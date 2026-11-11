@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_case_insensitive
+ON users (LOWER(email));
+
 CREATE TABLE IF NOT EXISTS coach_applications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   coach_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -64,6 +67,9 @@ CREATE TABLE IF NOT EXISTS program_sessions (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_program_sessions_unique_slot
+ON program_sessions (week_id, day_of_week, session_period);
+
 CREATE TABLE IF NOT EXISTS program_assignments (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   program_id INTEGER NOT NULL REFERENCES programs(id) ON DELETE CASCADE,
@@ -96,6 +102,9 @@ CREATE TABLE IF NOT EXISTS assignment_sessions (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_assignment_sessions_unique_slot
+ON assignment_sessions (assignment_id, week_number, day_of_week, session_period);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

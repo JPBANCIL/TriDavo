@@ -5,9 +5,13 @@ const Database = require('better-sqlite3');
 let db = null;
 let initialized = false;
 
+function resolveConfiguredPath(configured, defaultPath) {
+  if (!configured) return defaultPath;
+  return path.isAbsolute(configured) ? path.normalize(configured) : path.resolve(__dirname, '..', configured);
+}
+
 function resolveDbPath() {
-  const configured = process.env.DATABASE_PATH || path.join(__dirname, 'tridavsur.db');
-  return path.isAbsolute(configured) ? configured : path.resolve(process.cwd(), configured);
+  return resolveConfiguredPath(process.env.DATABASE_PATH, path.join(__dirname, 'tridavsur.db'));
 }
 
 const database = {
@@ -19,6 +23,9 @@ const database = {
     fs.mkdirSync(dir, { recursive: true });
 
     db = new Database(dbPath);
+    fs.chmodSync(dbPath, 0o600);
+    db.pragma('journal_mode = WAL');
+    db.pragma('busy_timeout = 5000');
     db.pragma('foreign_keys = ON');
 
     const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
@@ -48,7 +55,9 @@ const database = {
       db = null;
       initialized = false;
     }
-  }
+  },
+  resolveConfiguredPath,
+  resolveDbPath,
 };
 
 module.exports = database;

@@ -5,8 +5,11 @@ node_modules/
 logs/
 *.log
 *.db
+*.db-*
 *.sqlite
+*.sqlite-*
 *.sqlite3
+*.sqlite3-*
 .DS_Store
 coverage/
 .tmp/

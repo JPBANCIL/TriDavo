@@ -5,6 +5,7 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const Database = require('better-sqlite3');
 const database = require('./database/database');
 
@@ -12,10 +13,15 @@ class SqliteSessionStore extends session.Store {
   constructor(options = {}) {
     super();
     this.tableName = options.table || 'sessions';
-    this.dbPath = options.db || path.join(process.cwd(), 'database', 'sessions.db');
+    this.dbPath = options.db || database.resolveConfiguredPath(
+      process.env.SESSION_DATABASE_PATH,
+      path.join(__dirname, 'database', 'sessions.db')
+    );
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     this.db = new Database(this.dbPath);
+    fs.chmodSync(this.dbPath, 0o600);
     this.db.pragma('journal_mode = WAL');
+    this.db.pragma('busy_timeout = 5000');
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS ${this.tableName} (
         sid TEXT PRIMARY KEY,
@@ -77,15 +83,43 @@ class SqliteSessionStore extends session.Store {
   touch(sid, sess, callback) {
     this.set(sid, sess, callback);
   }
+
+  close() {
+    if (this.db && this.db.open) this.db.close();
+  }
 }
 
 const app = express();
 const publicDir = path.join(__dirname, 'public');
-const appDatabasePath = process.env.DATABASE_PATH ?
-  (path.isAbsolute(process.env.DATABASE_PATH) ? process.env.DATABASE_PATH : path.resolve(process.cwd(), process.env.DATABASE_PATH)) :
-  path.join(__dirname, 'database', 'tridavsur.db');
-const sessionDatabasePath = path.join(__dirname, 'database', 'sessions.db');
+if (typeof process.loadEnvFile === 'function' && fs.existsSync(path.join(__dirname, '.env'))) {
+  process.loadEnvFile(path.join(__dirname, '.env'));
+}
 const isProduction = process.env.NODE_ENV === 'production';
+function configuredDatabasePath(variable, defaultPath) {
+  const configured = process.env[variable];
+  if (isProduction && !configured) throw new Error(`${variable} must be configured in production.`);
+  if (isProduction && !path.isAbsolute(configured)) throw new Error(`${variable} must be an absolute path in production.`);
+  return database.resolveConfiguredPath(configured, defaultPath);
+}
+
+const appDatabasePath = configuredDatabasePath('DATABASE_PATH', path.join(__dirname, 'database', 'tridavsur.db'));
+const sessionDatabasePath = configuredDatabasePath('SESSION_DATABASE_PATH', path.join(__dirname, 'database', 'sessions.db'));
+const sessionSecret = process.env.SESSION_SECRET || (isProduction ? '' : 'tridavsur-local-secret');
+
+function isWithinDirectory(filePath, directoryPath) {
+  const relativePath = path.relative(directoryPath, filePath);
+  return relativePath === '' || (relativePath !== '..' && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath));
+}
+
+for (const [variable, filePath] of [['DATABASE_PATH', appDatabasePath], ['SESSION_DATABASE_PATH', sessionDatabasePath]]) {
+  if (isWithinDirectory(filePath, publicDir)) {
+    throw new Error(`${variable} must be outside the publicly served directory.`);
+  }
+}
+
+if (isProduction && sessionSecret.length < 32) {
+  throw new Error('SESSION_SECRET must contain at least 32 characters in production.');
+}
 
 fs.mkdirSync(path.dirname(appDatabasePath), { recursive: true });
 fs.mkdirSync(path.dirname(sessionDatabasePath), { recursive: true });
@@ -104,17 +138,31 @@ const DAY_ORDER = {
 };
 const VALID_SESSION_PERIODS = ['AM', 'PM'];
 const VALID_DAYS = Object.keys(DAY_ORDER);
+const VALID_PROGRAM_SPORTS = ['Swimming', 'Cycling', 'Running', 'Triathlon', 'Duathlon', 'Aquathlon'];
+const VALID_SESSION_SPORTS = [...VALID_PROGRAM_SPORTS, 'Strength', 'Recovery', 'Rest'];
 
 app.disable('x-powered-by');
-app.use(helmet({ contentSecurityPolicy: false }));
+if (isProduction) app.set('trust proxy', 1);
+app.use(helmet({
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+      fontSrc: ["'self'", 'https://fonts.gstatic.com'],
+      imgSrc: ["'self'", 'data:', 'blob:'],
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      frameAncestors: ["'none'"],
+    },
+  },
+}));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false }));
+const sessionStore = new SqliteSessionStore({ db: sessionDatabasePath, table: 'sessions' });
 app.use(session({
-  store: new SqliteSessionStore({
-    db: sessionDatabasePath,
-    table: 'sessions'
-  }),
-  secret: process.env.SESSION_SECRET || 'tridavsur-local-secret',
+  store: sessionStore,
+  secret: sessionSecret,
   resave: false,
   saveUninitialized: false,
   cookie: {
@@ -124,6 +172,25 @@ app.use(session({
     maxAge: 1000 * 60 * 60 * 24 * 7
   }
 }));
+
+app.use('/api', (request, response, next) => {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return next();
+  if (!request.is('application/json')) {
+    return response.status(415).json({ message: 'Send changes as an application/json request.' });
+  }
+
+  const fetchSite = request.get('sec-fetch-site');
+  if (fetchSite && fetchSite !== 'same-origin') {
+    return response.status(403).json({ message: 'Cross-origin requests are not allowed.' });
+  }
+
+  const origin = request.get('origin');
+  const requestOrigin = `${request.protocol}://${request.get('host')}`;
+  if (origin && origin !== requestOrigin) {
+    return response.status(403).json({ message: 'Cross-origin requests are not allowed.' });
+  }
+  next();
+});
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -146,7 +213,7 @@ function publicUser(user) {
 }
 
 function requireLogin(request, response, next) {
-  if (!request.session.userId) {
+  if (!request.session.userId || !request.user) {
     return response.status(401).json({ message: 'Please log in to continue.' });
   }
   next();
@@ -176,12 +243,6 @@ function isValidUserRole(value) {
   return value === 'coach' || value === 'athlete';
 }
 
-function ensureSessionId(req) {
-  if (!req.sessionID) {
-    throw new Error('Missing session identifier.');
-  }
-}
-
 function addAuditLog(actorUserId, action, resourceType, resourceId, outcome, metadata = {}) {
   try {
     database.run(
@@ -191,19 +252,6 @@ function addAuditLog(actorUserId, action, resourceType, resourceId, outcome, met
   } catch (error) {
     console.warn('Audit log failed:', error.message);
   }
-}
-
-function parseArrayInput(value) {
-  if (Array.isArray(value)) return value;
-  if (typeof value === 'string') {
-    try {
-      const parsed = JSON.parse(value);
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  }
-  return [];
 }
 
 function getProgramById(id) {
@@ -313,12 +361,80 @@ async function createProgramForUser(request, response) {
   const sport = validText(body.sport) ? String(body.sport).trim() : '';
   const goal = validText(body.goal) ? String(body.goal).trim() : '';
   const description = String(body.description || '').trim();
-  const durationWeeks = Number(body.duration_weeks || (Array.isArray(body.weeks) ? body.weeks.length : 1)) || 1;
+  const durationWeeks = Number(body.duration_weeks || (Array.isArray(body.weeks) ? body.weeks.length : 1));
   const startDate = body.start_date ? String(body.start_date).slice(0, 10) : null;
   const rawWeeks = Array.isArray(body.weeks) ? body.weeks : [];
 
-  if (!fullName || !sport || !goal || (!rawWeeks.length && !body.week_count)) {
-    return response.status(400).json({ message: 'Please complete the program name, sport, goal, and at least one week.' });
+  if (!fullName || fullName.length > 120 || !VALID_PROGRAM_SPORTS.includes(sport) || !goal || goal.length > 200 || description.length > 4000) {
+    return response.status(400).json({ message: 'Provide a valid program name, supported sport, goal, and description.' });
+  }
+  if (!Number.isInteger(durationWeeks) || durationWeeks < 1 || durationWeeks > 52 || rawWeeks.length > 52) {
+    return response.status(400).json({ message: 'Programs must contain between 1 and 52 weeks.' });
+  }
+  if (!rawWeeks.length) {
+    return response.status(400).json({ message: 'Add at least one program week.' });
+  }
+  if (rawWeeks.length !== durationWeeks) {
+    return response.status(400).json({ message: 'The program duration must match the number of submitted weeks.' });
+  }
+  if (startDate && (!/^\d{4}-\d{2}-\d{2}$/.test(startDate) || Number.isNaN(Date.parse(`${startDate}T00:00:00Z`)))) {
+    return response.status(400).json({ message: 'Enter a valid program start date.' });
+  }
+
+  const normalizedWeeks = [];
+  const weekNumbers = new Set();
+  const weeksToValidate = rawWeeks;
+  for (const [index, week] of weeksToValidate.entries()) {
+    if (!week || typeof week !== 'object' || Array.isArray(week)) {
+      return response.status(400).json({ message: 'Each program week must be a valid object.' });
+    }
+    const weekNumber = Number(week.week_number || index + 1);
+    if (!Number.isInteger(weekNumber) || weekNumber < 1 || weekNumber > durationWeeks || weekNumbers.has(weekNumber)) {
+      return response.status(400).json({ message: 'Week numbers must be unique and fit within the program duration.' });
+    }
+    weekNumbers.add(weekNumber);
+    if (week.sessions !== undefined && !Array.isArray(week.sessions)) {
+      return response.status(400).json({ message: 'Week sessions must be an array.' });
+    }
+    const sessions = Array.isArray(week.sessions) ? week.sessions : [];
+    if (sessions.length > 14) return response.status(400).json({ message: 'Each week can contain at most 14 sessions.' });
+    const normalizedSessions = [];
+    const occupiedSlots = new Set();
+    for (const session of sessions) {
+      if (!session || typeof session !== 'object' || Array.isArray(session)) {
+        return response.status(400).json({ message: 'Each workout session must be a valid object.' });
+      }
+      const day = String(session.day_of_week || '').trim();
+      const period = String(session.session_period || session.period || 'AM').trim().toUpperCase();
+      const title = String(session.title || session.name || '').trim();
+      const sessionSport = String(session.sport || sport).trim();
+      const duration = Number(session.duration_minutes || 0);
+      const distance = Number(session.distance_km || 0);
+      const slot = `${day}:${period}`;
+      if (!VALID_DAYS.includes(day) || !VALID_SESSION_PERIODS.includes(period) || !title || title.length > 120 || !VALID_SESSION_SPORTS.includes(sessionSport)) {
+        return response.status(400).json({ message: 'Each session needs a valid day, AM/PM period, workout name, and discipline.' });
+      }
+      if (!Number.isInteger(duration) || duration < 0 || duration > 1440 || !Number.isFinite(distance) || distance < 0 || distance > 1000) {
+        return response.status(400).json({ message: 'Session duration must be 0-1440 minutes and distance 0-1000 km.' });
+      }
+      if (occupiedSlots.has(slot)) return response.status(400).json({ message: 'Each day can have only one AM and one PM session.' });
+      occupiedSlots.add(slot);
+      normalizedSessions.push({
+        day_of_week: day,
+        session_period: period,
+        title,
+        sport: sessionSport,
+        description: String(session.description || '').trim().slice(0, 2000),
+        duration_minutes: duration,
+        distance_km: distance,
+        intensity: String(session.intensity || '').trim().slice(0, 60),
+        notes: String(session.notes || '').trim().slice(0, 1000),
+      });
+    }
+    normalizedWeeks.push({ week_number: weekNumber, sessions: normalizedSessions });
+  }
+  if (weekNumbers.size !== durationWeeks || Array.from({ length: durationWeeks }, (_, index) => weekNumbers.has(index + 1)).some((exists) => !exists)) {
+    return response.status(400).json({ message: 'Program weeks must be numbered consecutively from week 1.' });
   }
 
   const programRecord = database.transaction(() => {
@@ -328,58 +444,21 @@ async function createProgramForUser(request, response) {
     );
 
     const programId = result.lastInsertRowid;
-    const weeks = rawWeeks.length ? rawWeeks : [{ week_number: 1, sessions: [] }];
-
-    weeks.forEach((week, index) => {
-      const weekNumber = Number(week.week_number || index + 1);
-      const weekResult = database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?)', [programId, weekNumber]);
+    normalizedWeeks.forEach((week) => {
+      const weekResult = database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?)', [programId, week.week_number]);
       const weekId = weekResult.lastInsertRowid;
-      const sessions = Array.isArray(week.sessions) ? week.sessions : [];
-
-      sessions.forEach((session) => {
-        const day = String(session.day_of_week || '').trim();
-        const period = String(session.session_period || session.period || 'AM').trim().toUpperCase();
-        const title = String(session.title || session.name || '').trim();
-        const sessionSport = String(session.sport || body.sport || '').trim();
-
-        if (!VALID_DAYS.includes(day)) return;
-        if (!VALID_SESSION_PERIODS.includes(period)) return;
-        if (!title) return;
-
+      week.sessions.forEach((session) => {
         database.run(
           'INSERT INTO program_sessions (program_id, week_id, day_of_week, session_period, title, sport, description, duration_minutes, distance_km, intensity, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [programId, weekId, day, period, title, sessionSport, String(session.description || ''), Number(session.duration_minutes || 0), Number(session.distance_km || 0), String(session.intensity || ''), String(session.notes || '')]
+          [programId, weekId, session.day_of_week, session.session_period, session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes]
         );
       });
     });
 
-    return { programId, weeks };
+    return { programId, weeks: normalizedWeeks };
   });
 
   const programResult = programRecord;
-  const selectedAthletes = parseArrayInput(body.athlete_ids);
-  const athleteIds = selectedAthletes.map((value) => Number(value)).filter((value) => Number.isInteger(value) && value > 0);
-
-  if (user.role === 'coach' && athleteIds.length) {
-    const acceptedAthletes = [];
-    athleteIds.forEach((athleteId) => {
-      const relationship = getCoachRelationship(user.id, athleteId);
-      if (!relationship) return;
-      const existingAssignment = database.get('SELECT id FROM program_assignments WHERE program_id = ? AND athlete_id = ?', [programResult.programId, athleteId]);
-      if (existingAssignment) return;
-      const assignmentResult = database.run(
-        'INSERT INTO program_assignments (program_id, coach_id, athlete_id, status) VALUES (?, ?, ?, ?)',
-        [programResult.programId, user.id, athleteId, 'active']
-      );
-      cloneAssignmentSessions(programResult.programId, assignmentResult.lastInsertRowid);
-      acceptedAthletes.push(athleteId);
-    });
-
-    if (!acceptedAthletes.length) {
-      return response.status(400).json({ message: 'No valid accepted athletes were selected for assignment.' });
-    }
-  }
-
   const storedProgram = getProgramById(programResult.programId);
   addAuditLog(user.id, 'program_created', 'program', storedProgram.id, 'success', { sport: storedProgram.sport });
   return response.status(201).json({ message: 'Program saved.', program: serializeProgram(storedProgram) });
@@ -387,13 +466,14 @@ async function createProgramForUser(request, response) {
 
 app.post('/api/auth/register', authLimiter, async (request, response) => {
   try {
-    const fullName = String(request.body.full_name || '').trim();
-    const email = normalizeEmail(request.body.email);
-    const password = String(request.body.password || '');
-    const role = String(request.body.role || '').trim();
+    const body = request.body || {};
+    const fullName = String(body.full_name || '').trim();
+    const email = normalizeEmail(body.email);
+    const password = String(body.password || '');
+    const role = String(body.role || '').trim();
 
-    if (!validText(fullName, 2) || !email || !validText(password, 8) || !isValidUserRole(role)) {
-      return response.status(400).json({ message: 'Please provide a valid full name, email, password of at least 8 characters, and a role.' });
+    if (!validText(fullName, 2) || fullName.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8 || password.length > 72 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password) || !isValidUserRole(role)) {
+      return response.status(400).json({ message: 'Provide a name, valid email, password with at least 8 characters including a letter and number, and an account role.' });
     }
 
     const existingUser = database.get('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
@@ -413,7 +493,10 @@ app.post('/api/auth/register', authLimiter, async (request, response) => {
         return response.status(500).json({ message: 'Could not create your session.' });
       }
       request.session.userId = user.id;
-      request.session.save(() => {
+      request.session.save((saveError) => {
+        if (saveError) {
+          return response.status(500).json({ message: 'Could not save your session.' });
+        }
         addAuditLog(user.id, 'user_registered', 'user', user.id, 'success', { role: user.role });
         response.status(201).json({ message: 'Account created.', user: publicUser(user) });
       });
@@ -426,17 +509,19 @@ app.post('/api/auth/register', authLimiter, async (request, response) => {
 
 app.post('/api/auth/login', authLimiter, async (request, response) => {
   try {
-    const email = normalizeEmail(request.body.email);
-    const password = String(request.body.password || '');
+    const body = request.body || {};
+    const email = normalizeEmail(body.email);
+    const password = String(body.password || '');
 
     const user = database.get('SELECT * FROM users WHERE LOWER(email) = ?', [email]);
     if (!user) {
+      addAuditLog(null, 'login_failed', 'user', null, 'denied', { reason: 'unknown_account' });
       return response.status(401).json({ message: 'Email or password is incorrect.' });
     }
 
     const validPassword = await bcrypt.compare(password, user.password_hash);
     if (!validPassword) {
-      addAuditLog(user.id, 'login_failed', 'user', user.id, 'denied', { email: email });
+      addAuditLog(user.id, 'login_failed', 'user', user.id, 'denied', { reason: 'invalid_password' });
       return response.status(401).json({ message: 'Email or password is incorrect.' });
     }
 
@@ -445,7 +530,10 @@ app.post('/api/auth/login', authLimiter, async (request, response) => {
         return response.status(500).json({ message: 'Unable to start your session.' });
       }
       request.session.userId = user.id;
-      request.session.save(() => {
+      request.session.save((saveError) => {
+        if (saveError) {
+          return response.status(500).json({ message: 'Unable to save your session.' });
+        }
         const safeUser = publicUser(user);
         addAuditLog(user.id, 'login_success', 'user', user.id, 'success', { role: user.role });
         response.json({ message: 'Welcome back.', user: safeUser });
@@ -464,6 +552,12 @@ app.post('/api/auth/logout', requireLogin, (request, response) => {
       return response.status(500).json({ message: 'Could not log you out securely.' });
     }
     addAuditLog(userId, 'logout', 'session', userId, 'success');
+    response.clearCookie('connect.sid', {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: isProduction,
+      path: '/',
+    });
     response.json({ message: 'Logged out.' });
   });
 });
@@ -477,8 +571,8 @@ app.get('/api/auth/me', (request, response) => {
 });
 
 app.get('/api/coaches', requireLogin, (request, response) => {
-  const coaches = database.all('SELECT id, full_name, email, role FROM users WHERE role = ?', ['coach']);
-  response.json({ coaches: coaches.map((coach) => ({ id: coach.id, full_name: coach.full_name, email: coach.email, role: coach.role })) });
+  const coaches = database.all('SELECT id, full_name, role FROM users WHERE role = ?', ['coach']);
+  response.json({ coaches });
 });
 
 app.get('/api/coach-applications', requireLogin, (request, response) => {
@@ -488,7 +582,7 @@ app.get('/api/coach-applications', requireLogin, (request, response) => {
       FROM coach_applications ca
       JOIN users u ON u.id = ca.athlete_id
       WHERE ca.coach_id = ?
-      ORDER BY ca.created_at DESC
+      ORDER BY ca.created_at DESC, ca.id DESC
     `, [request.user.id]);
     return response.json({ applications });
   }
@@ -499,7 +593,7 @@ app.get('/api/coach-applications', requireLogin, (request, response) => {
       FROM coach_applications ca
       JOIN users u ON u.id = ca.coach_id
       WHERE ca.athlete_id = ?
-      ORDER BY ca.created_at DESC
+      ORDER BY ca.created_at DESC, ca.id DESC
     `, [request.user.id]);
     return response.json({ applications });
   }
@@ -512,11 +606,15 @@ app.post('/api/coach-applications', requireLogin, (request, response) => {
     return response.status(403).json({ message: 'Only athletes can submit coach applications.' });
   }
 
-  const coachId = Number(request.body.coach_id);
-  const message = String(request.body.message || '').trim();
+  const body = request.body || {};
+  const coachId = Number(body.coach_id);
+  const message = String(body.message || '').trim();
 
   if (!Number.isInteger(coachId) || coachId <= 0) {
     return response.status(400).json({ message: 'Select a valid coach.' });
+  }
+  if (message.length > 1000) {
+    return response.status(400).json({ message: 'Application messages must be 1000 characters or fewer.' });
   }
 
   const coach = database.get('SELECT id, full_name, role FROM users WHERE id = ? AND role = ?', [coachId, 'coach']);
@@ -531,6 +629,9 @@ app.post('/api/coach-applications', requireLogin, (request, response) => {
 
   if (duplicate) {
     return response.status(409).json({ message: 'A pending application already exists for this coach.' });
+  }
+  if (getCoachRelationship(coachId, request.user.id)) {
+    return response.status(409).json({ message: 'You are already connected with this coach.' });
   }
 
   const result = database.run(
@@ -547,7 +648,7 @@ app.put('/api/coach-applications/:id', requireLogin, (request, response) => {
     return response.status(403).json({ message: 'Only coaches can manage applications.' });
   }
 
-  const status = String(request.body.status || '').trim().toLowerCase();
+  const status = String((request.body || {}).status || '').trim().toLowerCase();
   if (!['accepted', 'rejected'].includes(status)) {
     return response.status(400).json({ message: 'Use accepted or rejected status.' });
   }
@@ -559,22 +660,141 @@ app.put('/api/coach-applications/:id', requireLogin, (request, response) => {
   if (application.coach_id !== request.user.id) {
     return response.status(403).json({ message: 'You can only manage applications addressed to you.' });
   }
+  if (application.status !== 'pending') {
+    return response.status(409).json({ message: 'Only pending applications can be changed.' });
+  }
 
   database.run('UPDATE coach_applications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [status, request.params.id]);
   addAuditLog(request.user.id, `application_${status}`, 'coach_application', application.id, 'success', { athlete_id: application.athlete_id });
   response.json({ message: `Application ${status}.` });
 });
 
+app.get('/api/coach/summary', requireLogin, requireRole('coach'), (request, response) => {
+  const acceptedAthletes = database.get(
+    "SELECT COUNT(DISTINCT athlete_id) AS count FROM coach_applications WHERE coach_id = ? AND status = 'accepted'",
+    [request.user.id]
+  ).count;
+  const pendingApplications = database.get(
+    "SELECT COUNT(*) AS count FROM coach_applications WHERE coach_id = ? AND status = 'pending'",
+    [request.user.id]
+  ).count;
+  const programs = database.get('SELECT COUNT(*) AS count FROM programs WHERE owner_user_id = ? AND coach_id = ?', [request.user.id, request.user.id]).count;
+  const assignments = database.get(
+    "SELECT COUNT(*) AS count FROM program_assignments WHERE coach_id = ? AND status = 'active'",
+    [request.user.id]
+  ).count;
+  const progress = database.get(`
+    SELECT COUNT(ass.id) AS total_workouts,
+      COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
+    FROM program_assignments pa
+    JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+    WHERE pa.coach_id = ? AND pa.status = 'active'
+      AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest'
+  `, [request.user.id]);
+  const recentActivity = database.all(`
+    SELECT action, resource_type, resource_id, outcome, created_at
+    FROM (
+      SELECT action, resource_type, resource_id, outcome, created_at
+      FROM audit_logs
+      WHERE actor_user_id = ?
+      UNION ALL
+      SELECT 'workout_completed' AS action, 'assignment_session' AS resource_type,
+        ass.id AS resource_id, 'success' AS outcome, ass.completed_at AS created_at
+      FROM assignment_sessions ass
+      JOIN program_assignments pa ON pa.id = ass.assignment_id
+      WHERE pa.coach_id = ? AND pa.status = 'active' AND ass.completed = 1
+    )
+    ORDER BY created_at DESC, resource_id DESC
+    LIMIT 8
+  `, [request.user.id, request.user.id]);
+
+  response.json({
+    accepted_athletes: acceptedAthletes,
+    pending_applications: pendingApplications,
+    programs,
+    active_assignments: assignments,
+    total_workouts: progress.total_workouts,
+    completed: progress.completed,
+    recent_activity: recentActivity,
+  });
+});
+
+app.get('/api/athlete/summary', requireLogin, requireRole('athlete'), (request, response) => {
+  const progress = database.get(`
+    SELECT COUNT(ass.id) AS total_workouts,
+      COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
+    FROM program_assignments pa
+    JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+    WHERE pa.athlete_id = ? AND pa.status = 'active'
+      AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest'
+  `, [request.user.id]);
+  const weekly = database.get(`
+    SELECT COUNT(*) AS completed
+    FROM assignment_sessions ass
+    JOIN program_assignments pa ON pa.id = ass.assignment_id
+    WHERE pa.athlete_id = ? AND pa.status = 'active' AND ass.completed = 1
+      AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest'
+      AND ass.completed_at >= datetime('now', '-7 days')
+  `, [request.user.id]);
+  response.json({
+    total_workouts: progress.total_workouts,
+    completed: progress.completed,
+    completed_this_week: weekly.completed,
+    completion_rate: progress.total_workouts ? Math.round(progress.completed / progress.total_workouts * 100) : 0,
+  });
+});
+
 app.get('/api/athletes', requireLogin, requireRole('coach'), (request, response) => {
   const athletes = database.all(`
-    SELECT u.id, u.full_name, u.email, ca.status, MAX(ca.updated_at) AS last_updated
+    SELECT u.id, u.full_name, u.email, ca.status, MAX(ca.updated_at) AS last_updated,
+      (SELECT p.name FROM program_assignments pa JOIN programs p ON p.id = pa.program_id
+        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active'
+        ORDER BY pa.assigned_at DESC LIMIT 1) AS current_program,
+      (SELECT COUNT(ass.id) FROM program_assignments pa JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active'
+          AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest') AS total_workouts,
+      (SELECT COUNT(ass.id) FROM program_assignments pa JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active' AND ass.completed = 1
+          AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest') AS completed_workouts,
+      (SELECT MAX(ass.completed_at) FROM program_assignments pa JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active' AND ass.completed = 1) AS last_training_activity
     FROM coach_applications ca
     JOIN users u ON u.id = ca.athlete_id
     WHERE ca.coach_id = ? AND ca.status = 'accepted'
     GROUP BY u.id, u.full_name, u.email, ca.status
     ORDER BY u.full_name ASC
-  `, [request.user.id]);
+  `, [request.user.id, request.user.id, request.user.id, request.user.id, request.user.id]);
   response.json({ athletes });
+});
+
+app.get('/api/athletes/:id', requireLogin, requireRole('coach'), (request, response) => {
+  const athleteId = Number(request.params.id);
+  if (!Number.isSafeInteger(athleteId) || athleteId < 1) return response.status(400).json({ message: 'Select a valid athlete.' });
+  const relationship = getCoachRelationship(request.user.id, athleteId);
+  if (!relationship) return response.status(404).json({ message: 'Athlete not found in your roster.' });
+
+  const athlete = database.get('SELECT id, full_name, email, created_at FROM users WHERE id = ? AND role = ?', [athleteId, 'athlete']);
+  if (!athlete) return response.status(404).json({ message: 'Athlete not found in your roster.' });
+
+  const assignments = database.all(`
+    SELECT pa.id AS assignment_id, pa.status, pa.assigned_at, p.id AS program_id, p.name, p.sport, p.goal,
+      COUNT(CASE WHEN LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN ass.id END) AS total_workouts,
+      COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed_workouts,
+      MAX(ass.completed_at) AS last_training_activity
+    FROM program_assignments pa
+    JOIN programs p ON p.id = pa.program_id
+    LEFT JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+    WHERE pa.coach_id = ? AND pa.athlete_id = ?
+    GROUP BY pa.id, p.id
+    ORDER BY pa.assigned_at DESC
+  `, [request.user.id, athleteId]);
+  const summaries = assignments.map((assignment) => ({
+    ...assignment,
+    completion_rate: assignment.total_workouts ? Math.round(assignment.completed_workouts / assignment.total_workouts * 100) : 0,
+    sessions: listAssignmentSessions(assignment.assignment_id).map(sanitizeProgramSession),
+  }));
+
+  response.json({ athlete: publicUser(athlete), assignments: summaries });
 });
 
 app.get('/api/programs', requireLogin, (request, response) => {
@@ -588,7 +808,7 @@ app.get('/api/programs', requireLogin, (request, response) => {
     SELECT p.*, pa.id AS assignment_id
     FROM program_assignments pa
     JOIN programs p ON p.id = pa.program_id
-    WHERE pa.athlete_id = ?
+    WHERE pa.athlete_id = ? AND pa.status = 'active'
     ORDER BY pa.assigned_at DESC
   `, [request.user.id]);
 
@@ -601,6 +821,268 @@ app.get('/api/programs', requireLogin, (request, response) => {
 
 app.post('/api/programs', requireLogin, async (request, response) => {
   await createProgramForUser(request, response);
+});
+
+app.post('/api/programs/:id/assignments', requireLogin, requireRole('coach'), (request, response) => {
+  const programId = Number(request.params.id);
+  const athleteIds = request.body && request.body.athlete_ids;
+
+  if (!Number.isSafeInteger(programId) || programId < 1) {
+    return response.status(400).json({ message: 'Select a valid program.' });
+  }
+  if (!Array.isArray(athleteIds) || athleteIds.length === 0 || athleteIds.length > 100) {
+    return response.status(400).json({ message: 'Select between 1 and 100 athletes.' });
+  }
+
+  const program = getProgramById(programId);
+  if (!program) {
+    return response.status(404).json({ message: 'Program not found.' });
+  }
+  if (program.owner_user_id !== request.user.id || program.coach_id !== request.user.id) {
+    return response.status(403).json({ message: 'You can only assign programs you own.' });
+  }
+
+  const results = [];
+  const eligibleAthleteIds = [];
+  const seenAthleteIds = new Set();
+
+  athleteIds.forEach((value) => {
+    const athleteId = Number(value);
+    if (!Number.isSafeInteger(athleteId) || athleteId < 1) {
+      results.push({ athlete_id: value, status: 'failed', reason: 'invalid_id' });
+      return;
+    }
+    if (seenAthleteIds.has(athleteId)) {
+      results.push({ athlete_id: athleteId, status: 'skipped', reason: 'duplicate_selection' });
+      return;
+    }
+    seenAthleteIds.add(athleteId);
+
+    if (!getCoachRelationship(request.user.id, athleteId)) {
+      results.push({ athlete_id: athleteId, status: 'failed', reason: 'not_eligible' });
+      return;
+    }
+
+    const existing = database.get(
+      "SELECT id FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = 'active'",
+      [programId, athleteId]
+    );
+    if (existing) {
+      results.push({ athlete_id: athleteId, status: 'skipped', reason: 'already_assigned' });
+      return;
+    }
+
+    eligibleAthleteIds.push(athleteId);
+  });
+
+  database.transaction(() => {
+    eligibleAthleteIds.forEach((athleteId) => {
+      const assignmentResult = database.run(
+        'INSERT INTO program_assignments (program_id, coach_id, athlete_id, status) VALUES (?, ?, ?, ?)',
+        [programId, request.user.id, athleteId, 'active']
+      );
+      cloneAssignmentSessions(programId, assignmentResult.lastInsertRowid);
+      results.push({ athlete_id: athleteId, assignment_id: assignmentResult.lastInsertRowid, status: 'assigned' });
+    });
+  });
+  eligibleAthleteIds.forEach((athleteId) => {
+    const assignment = database.get(
+      "SELECT id FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = 'active'",
+      [programId, athleteId]
+    );
+    addAuditLog(request.user.id, 'program_assigned', 'program_assignment', assignment.id, 'success', { athlete_id: athleteId, program_id: programId });
+  });
+
+  const successful = results.filter((result) => result.status === 'assigned').length;
+  const skipped = results.filter((result) => result.status === 'skipped').length;
+  const failed = results.filter((result) => result.status === 'failed').length;
+  response.status(successful || skipped ? 200 : 400).json({
+    message: `Assigned to ${successful} athlete${successful === 1 ? '' : 's'}; ${skipped} skipped; ${failed} failed.`,
+    successful,
+    skipped,
+    failed,
+    results
+  });
+});
+
+app.put('/api/programs/:id', requireLogin, (request, response) => {
+  const programId = Number(request.params.id);
+  const program = getProgramById(programId);
+  if (!program) return response.status(404).json({ message: 'Program not found.' });
+  if (program.owner_user_id !== request.user.id) {
+    return response.status(403).json({ message: 'You can only edit programs you own.' });
+  }
+
+  const body = request.body || {};
+  const name = String(body.name || '').trim();
+  const sport = String(body.sport || '').trim();
+  const goal = String(body.goal || '').trim();
+  const description = String(body.description || '').trim();
+  const weeks = body.weeks;
+  const durationWeeks = Number(body.duration_weeks || (Array.isArray(weeks) ? weeks.length : 0));
+  const validSports = ['Swimming', 'Cycling', 'Running', 'Triathlon', 'Duathlon', 'Aquathlon'];
+
+  if (!name || name.length > 120 || !validSports.includes(sport) || !goal || goal.length > 200 || description.length > 4000) {
+    return response.status(400).json({ message: 'Provide a valid name, supported sport, goal, and description.' });
+  }
+  if (!Array.isArray(weeks) || weeks.length < 1 || weeks.length > 52 || weeks.length !== durationWeeks || !Number.isInteger(durationWeeks) || durationWeeks < 1 || durationWeeks > 52) {
+    return response.status(400).json({ message: 'Programs must include between 1 and 52 weeks.' });
+  }
+
+  const weekNumbers = new Set();
+  const normalizedWeeks = [];
+  for (const [index, week] of weeks.entries()) {
+    if (!week || typeof week !== 'object' || Array.isArray(week)) {
+      return response.status(400).json({ message: 'Each program week must be a valid object.' });
+    }
+    const weekNumber = Number(week.week_number || index + 1);
+    if (!Number.isInteger(weekNumber) || weekNumber < 1 || weekNumber > 52 || weekNumbers.has(weekNumber)) {
+      return response.status(400).json({ message: 'Week numbers must be unique values from 1 to 52.' });
+    }
+    weekNumbers.add(weekNumber);
+
+    if (week.sessions !== undefined && !Array.isArray(week.sessions)) {
+      return response.status(400).json({ message: 'Week sessions must be an array.' });
+    }
+    const sessions = Array.isArray(week.sessions) ? week.sessions : [];
+    if (sessions.length > 14) return response.status(400).json({ message: 'Each week can contain at most 14 sessions.' });
+    const normalizedSessions = [];
+    for (const session of sessions) {
+      if (!session || typeof session !== 'object' || Array.isArray(session)) {
+        return response.status(400).json({ message: 'Each workout session must be a valid object.' });
+      }
+      const day = String(session.day_of_week || '').trim();
+      const period = String(session.session_period || '').trim().toUpperCase();
+      const title = String(session.title || '').trim();
+      const sessionSport = String(session.sport || '').trim();
+      const duration = Number(session.duration_minutes || 0);
+      const distance = Number(session.distance_km || 0);
+      if (!VALID_DAYS.includes(day) || !VALID_SESSION_PERIODS.includes(period) || !title || title.length > 120) {
+        return response.status(400).json({ message: 'Each session needs a valid day, AM/PM period, and workout name.' });
+      }
+      if (!sessionSport || sessionSport.length > 40 || !Number.isInteger(duration) || duration < 0 || duration > 1440 || !Number.isFinite(distance) || distance < 0 || distance > 1000) {
+        return response.status(400).json({ message: 'Check the session discipline, duration, and distance values.' });
+      }
+      const duplicateSlot = normalizedSessions.some((entry) => entry.day_of_week === day && entry.session_period === period);
+      if (duplicateSlot) return response.status(400).json({ message: 'A day can have only one AM and one PM session.' });
+      normalizedSessions.push({
+        day_of_week: day,
+        session_period: period,
+        title,
+        sport: sessionSport,
+        description: String(session.description || '').trim().slice(0, 2000),
+        duration_minutes: duration,
+        distance_km: distance,
+        intensity: String(session.intensity || '').trim().slice(0, 60),
+        notes: String(session.notes || '').trim().slice(0, 1000)
+      });
+    }
+    normalizedWeeks.push({ week_number: weekNumber, sessions: normalizedSessions });
+  }
+  if (weekNumbers.size !== durationWeeks || Array.from({ length: durationWeeks }, (_, index) => weekNumbers.has(index + 1)).some((exists) => !exists)) {
+    return response.status(400).json({ message: 'Program weeks must be numbered consecutively from week 1.' });
+  }
+
+  const startDate = body.start_date ? String(body.start_date).slice(0, 10) : null;
+  database.transaction(() => {
+    database.run(
+      'UPDATE programs SET name = ?, sport = ?, goal = ?, description = ?, duration_weeks = ?, start_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      [name, sport, goal, description, durationWeeks, startDate, programId]
+    );
+    const existingWeeks = new Map(database.all('SELECT id, week_number FROM program_weeks WHERE program_id = ?', [programId]).map((week) => [week.week_number, week.id]));
+    const retainedWeekIds = new Set();
+
+    normalizedWeeks.forEach((week) => {
+      let weekId = existingWeeks.get(week.week_number);
+      if (!weekId) {
+        weekId = database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?)', [programId, week.week_number]).lastInsertRowid;
+      }
+      retainedWeekIds.add(weekId);
+
+      const desiredSlots = new Set();
+      week.sessions.forEach((session) => {
+        const slot = `${session.day_of_week}:${session.session_period}`;
+        desiredSlots.add(slot);
+        const existingSession = database.get(
+          'SELECT id FROM program_sessions WHERE week_id = ? AND day_of_week = ? AND session_period = ?',
+          [weekId, session.day_of_week, session.session_period]
+        );
+        if (existingSession) {
+          database.run(
+            'UPDATE program_sessions SET title = ?, sport = ?, description = ?, duration_minutes = ?, distance_km = ?, intensity = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+            [session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes, existingSession.id]
+          );
+        } else {
+          database.run(
+            'INSERT INTO program_sessions (program_id, week_id, day_of_week, session_period, title, sport, description, duration_minutes, distance_km, intensity, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            [programId, weekId, session.day_of_week, session.session_period, session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes]
+          );
+        }
+      });
+
+      database.all('SELECT id, day_of_week, session_period FROM program_sessions WHERE week_id = ?', [weekId])
+        .filter((session) => !desiredSlots.has(`${session.day_of_week}:${session.session_period}`))
+        .forEach((session) => database.run('DELETE FROM program_sessions WHERE id = ?', [session.id]));
+    });
+
+    existingWeeks.forEach((weekId) => {
+      if (!retainedWeekIds.has(weekId)) database.run('DELETE FROM program_weeks WHERE id = ?', [weekId]);
+    });
+  });
+
+  addAuditLog(request.user.id, 'program_updated', 'program', programId, 'success', { duration_weeks: durationWeeks });
+  response.json({ message: 'Program updated. Existing athlete assignments were not changed.', program: serializeProgram(getProgramById(programId)) });
+});
+
+app.post('/api/programs/:id/duplicate', requireLogin, (request, response) => {
+  const programId = Number(request.params.id);
+  const source = getProgramById(programId);
+  if (!source) return response.status(404).json({ message: 'Program not found.' });
+  if (source.owner_user_id !== request.user.id) {
+    return response.status(403).json({ message: 'You can only duplicate programs you own.' });
+  }
+
+  const copy = database.transaction(() => {
+    const inserted = database.run(
+      'INSERT INTO programs (owner_user_id, coach_id, athlete_id, name, sport, goal, description, duration_weeks, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [request.user.id, request.user.role === 'coach' ? request.user.id : null, request.user.role === 'athlete' ? request.user.id : null, `${source.name} copy`, source.sport, source.goal, source.description, source.duration_weeks, source.start_date]
+    );
+    const copyId = inserted.lastInsertRowid;
+    const sourceWeeks = database.all('SELECT * FROM program_weeks WHERE program_id = ? ORDER BY week_number', [programId]);
+
+    sourceWeeks.forEach((week) => {
+      const copiedWeek = database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?)', [copyId, week.week_number]);
+      const sessions = database.all('SELECT * FROM program_sessions WHERE week_id = ?', [week.id]);
+      sessions.forEach((session) => {
+        database.run(
+          'INSERT INTO program_sessions (program_id, week_id, day_of_week, session_period, title, sport, description, duration_minutes, distance_km, intensity, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [copyId, copiedWeek.lastInsertRowid, session.day_of_week, session.session_period, session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes]
+        );
+      });
+    });
+    return copyId;
+  });
+
+  addAuditLog(request.user.id, 'program_duplicated', 'program', copy, 'success', { source_program_id: programId });
+  response.status(201).json({ message: 'Program duplicated.', program: serializeProgram(getProgramById(copy)) });
+});
+
+app.delete('/api/programs/:id', requireLogin, (request, response) => {
+  const programId = Number(request.params.id);
+  const program = getProgramById(programId);
+  if (!program) return response.status(404).json({ message: 'Program not found.' });
+  if (program.owner_user_id !== request.user.id) {
+    return response.status(403).json({ message: 'You can only delete programs you own.' });
+  }
+
+  const assignmentHistory = database.get('SELECT COUNT(*) AS count FROM program_assignments WHERE program_id = ?', [programId]);
+  if (assignmentHistory.count) {
+    return response.status(409).json({ message: 'This program has assignment history and cannot be deleted.' });
+  }
+
+  database.run('DELETE FROM programs WHERE id = ?', [programId]);
+  addAuditLog(request.user.id, 'program_deleted', 'program', programId, 'success');
+  response.json({ message: 'Program deleted.' });
 });
 
 app.get('/api/programs/:id', requireLogin, (request, response) => {
@@ -626,6 +1108,10 @@ app.get('/api/programs/:id/sessions', requireLogin, (request, response) => {
     return response.status(404).json({ message: 'Program not found.' });
   }
 
+  if (request.user.role === 'coach' && program.owner_user_id !== request.user.id) {
+    return response.status(403).json({ message: 'This program is not available to your account.' });
+  }
+
   const assignment = request.user.role === 'athlete'
     ? database.get('SELECT * FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active'])
     : null;
@@ -649,6 +1135,10 @@ app.get('/api/programs/:id/progress', requireLogin, (request, response) => {
     return response.status(404).json({ message: 'Program not found.' });
   }
 
+  if (request.user.role === 'coach' && program.owner_user_id !== request.user.id) {
+    return response.status(403).json({ message: 'This progress record is not available.' });
+  }
+
   const assignment = request.user.role === 'athlete'
     ? database.get('SELECT * FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active'])
     : null;
@@ -660,12 +1150,24 @@ app.get('/api/programs/:id/progress', requireLogin, (request, response) => {
   let total = 0;
   let completed = 0;
 
-  if (assignment) {
+  if (request.user.role === 'coach') {
+    const aggregate = database.get(`
+        SELECT COUNT(ass.id) AS total,
+          COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
+      FROM program_assignments pa
+      JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+      WHERE pa.program_id = ? AND pa.coach_id = ? AND pa.status = 'active'
+        AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest'
+    `, [program.id, request.user.id]);
+    total = aggregate.total;
+    completed = aggregate.completed;
+  } else if (assignment) {
     const rows = listAssignmentSessions(assignment.id);
-    total = rows.length;
-    completed = rows.filter((row) => Number(row.completed) === 1).length;
+    const trainingRows = rows.filter((row) => row.title.toLowerCase() !== 'rest' && row.sport.toLowerCase() !== 'rest');
+    total = trainingRows.length;
+    completed = trainingRows.filter((row) => Number(row.completed) === 1).length;
   } else {
-    const rows = listProgramSessions(program.id);
+    const rows = listProgramSessions(program.id).filter((row) => row.title.toLowerCase() !== 'rest' && row.sport.toLowerCase() !== 'rest');
     total = rows.length;
     completed = 0;
   }
@@ -679,14 +1181,27 @@ app.put('/api/assignment-sessions/:id/complete', requireLogin, (request, respons
   if (!session) {
     return response.status(404).json({ message: 'Workout session not found.' });
   }
+  if (session.title.toLowerCase() === 'rest' || session.sport.toLowerCase() === 'rest') {
+    return response.status(400).json({ message: 'Rest sessions cannot be marked as completed workouts.' });
+  }
 
-  const assignment = database.get('SELECT * FROM program_assignments WHERE id = ? AND athlete_id = ?', [session.assignment_id, request.user.id]);
+  const assignment = database.get("SELECT * FROM program_assignments WHERE id = ? AND athlete_id = ? AND status = 'active'", [session.assignment_id, request.user.id]);
   if (!assignment) {
     return response.status(403).json({ message: 'You can only update your own assigned workout completion.' });
   }
 
-  const completed = request.body.completed === true || request.body.completed === 1 || request.body.completed === 'true' || request.body.completed === '1';
-  const note = String(request.body.athlete_completion_notes || session.athlete_completion_notes || '').trim();
+  const body = request.body || {};
+  const hasCompletionUpdate = Object.prototype.hasOwnProperty.call(body, 'completed');
+  if (hasCompletionUpdate && ![true, false, 0, 1, 'true', 'false', '0', '1'].includes(body.completed)) {
+    return response.status(400).json({ message: 'Completion must be true or false.' });
+  }
+  const completed = hasCompletionUpdate
+    ? body.completed === true || body.completed === 1 || body.completed === 'true' || body.completed === '1'
+    : Number(session.completed) === 1;
+  const note = String(body.athlete_completion_notes || session.athlete_completion_notes || '').trim();
+  if (note.length > 2000) {
+    return response.status(400).json({ message: 'Workout notes must be 2000 characters or fewer.' });
+  }
 
   database.run(
     'UPDATE assignment_sessions SET completed = ?, completed_at = ?, athlete_completion_notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
@@ -698,7 +1213,22 @@ app.put('/api/assignment-sessions/:id/complete', requireLogin, (request, respons
   response.json({ message: completed ? 'Workout marked complete.' : 'Workout marked incomplete.', session: sanitizeProgramSession(saved) });
 });
 
+app.get('/health', (request, response) => {
+  response.status(200).json({ status: 'ok' });
+});
+
+const privateStaticPath = /(^|\/)(?:\.env(?:\..*)?|.*\.(?:db|sqlite|sqlite3|wal|shm|log|bak|backup)(?:[-.].*)?)$/i;
+app.use((request, response, next) => {
+  if (privateStaticPath.test(request.path)) {
+    return response.status(404).end();
+  }
+  next();
+});
+
 app.use(express.static(publicDir));
+app.get('/vendor/html2canvas.min.js', (request, response) => {
+  response.sendFile(path.join(__dirname, 'node_modules', 'html2canvas', 'dist', 'html2canvas.min.js'));
+});
 app.get('*', (request, response) => {
   response.sendFile(path.join(publicDir, 'index.html'));
 });
@@ -708,9 +1238,9 @@ app.use((error, request, response, next) => {
   response.status(500).json({ message: 'Something went wrong while processing your request.' });
 });
 
-function startServer(port = Number(process.env.PORT || 3000)) {
+function startServer(port = Number(process.env.PORT || 3000), host = '0.0.0.0') {
   return new Promise((resolve) => {
-    const server = app.listen(port, () => resolve(server));
+    const server = app.listen(port, host, () => resolve(server));
   });
 }
 
@@ -719,7 +1249,11 @@ function stopServer(server) {
     if (!server) return resolve();
     server.close((error) => {
       if (error) reject(error);
-      else resolve();
+      else {
+        sessionStore.close();
+        database.close();
+        resolve();
+      }
     });
   });
 }
@@ -728,6 +1262,12 @@ if (require.main === module) {
   const port = Number(process.env.PORT || 3000);
   startServer(port).then((server) => {
     console.log(`TRIDAVSUR is running on http://localhost:${server.address().port}`);
+    const shutdown = () => stopServer(server).then(() => process.exit(0)).catch((error) => {
+      console.error('Unable to close server resources:', error.message);
+      process.exit(1);
+    });
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
   }).catch((error) => {
     console.error('Unable to start server:', error);
     process.exit(1);
