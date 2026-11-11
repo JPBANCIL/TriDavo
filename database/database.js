@@ -1,79 +1,52 @@
-const { AsyncLocalStorage } = require('async_hooks');
 const fs = require('fs');
 const path = require('path');
-const { Pool } = require('pg');
+const Database = require('better-sqlite3');
 
-const connectionString = process.env.DATABASE_URL;
-if (!connectionString) throw new Error('DATABASE_URL must be configured.');
+let db = null;
+let initialized = false;
 
-const pool = new Pool({ connectionString, max: 1 });
-const transactionContext = new AsyncLocalStorage();
-let initialization;
-
-function postgresPlaceholders(sql) {
-  let index = 0;
-  return sql.replace(/\?/g, () => `$${++index}`);
-}
-
-function query(sql, parameters = []) {
-  const client = transactionContext.getStore() || pool;
-  return client.query(postgresPlaceholders(sql), parameters);
+function resolveDbPath() {
+  const configured = process.env.DATABASE_PATH || path.join(__dirname, 'tridavsur.db');
+  return path.isAbsolute(configured) ? configured : path.resolve(process.cwd(), configured);
 }
 
 const database = {
-  pool,
   initialize() {
-    if (!initialization) {
-      const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
-      initialization = pool.query(schema);
-    }
-    return initialization;
-  },
-  prepare(sql) {
-    return {
-      get: async (...parameters) => (await query(sql, parameters)).rows[0],
-      all: async (...parameters) => (await query(sql, parameters)).rows,
-      run: async (...parameters) => {
-        const statement = /^\s*INSERT\b/i.test(sql) && !/\bRETURNING\b/i.test(sql)
-          ? `${sql} RETURNING id`
-          : sql;
-        const result = await query(statement, parameters);
-        return { changes: result.rowCount, lastInsertRowid: result.rows[0]?.id };
-      }
-    };
-  },
-  exec(sql) {
-    return query(sql);
-  },
-  transaction(callback) {
-    return (...parameters) => this.runTransaction(callback, parameters);
-  },
-  async runTransaction(callback, parameters) {
-    const activeClient = transactionContext.getStore();
-    if (activeClient) {
-      const savepoint = `tridavo_${Math.random().toString(36).slice(2)}`;
-      await activeClient.query(`SAVEPOINT ${savepoint}`);
-      try {
-        const result = await transactionContext.run(activeClient, () => callback(...parameters));
-        await activeClient.query(`RELEASE SAVEPOINT ${savepoint}`);
-        return result;
-      } catch (error) {
-        await activeClient.query(`ROLLBACK TO SAVEPOINT ${savepoint}`);
-        throw error;
-      }
-    }
+    if (initialized && db) return db;
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const result = await transactionContext.run(client, () => callback(...parameters));
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      throw error;
-    } finally {
-      client.release();
+    const dbPath = resolveDbPath();
+    const dir = path.dirname(dbPath);
+    fs.mkdirSync(dir, { recursive: true });
+
+    db = new Database(dbPath);
+    db.pragma('foreign_keys = ON');
+
+    const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
+    db.exec(schema);
+    initialized = true;
+    return db;
+  },
+  getDb() {
+    if (!db) this.initialize();
+    return db;
+  },
+  run(sql, params = []) {
+    return this.getDb().prepare(sql).run(...params);
+  },
+  get(sql, params = []) {
+    return this.getDb().prepare(sql).get(...params);
+  },
+  all(sql, params = []) {
+    return this.getDb().prepare(sql).all(...params);
+  },
+  transaction(fn) {
+    return this.getDb().transaction(fn)();
+  },
+  close() {
+    if (db) {
+      db.close();
+      db = null;
+      initialized = false;
     }
   }
 };

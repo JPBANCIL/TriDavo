@@ -1,21 +1,25 @@
 {
-  "name": "tridavo",
+  "name": "tridavsur",
   "version": "1.0.0",
-  "description": "Simple athlete and coach training management app",
+  "description": "TRIDAVSUR coach and athlete training management platform",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check api/index.js && node --check database/database.js && node --check public/app.js",
-    "build": "npm run check"
+    "test": "node --test",
+    "check": "node --check server.js && node --check database/database.js && node --check public/app.js",
+    "build": "npm run check && npm test"
   },
   "engines": {
     "node": "22.x"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
-    "connect-pg-simple": "^10.0.0",
+    "better-sqlite3": "^12.0.0",
+    "connect-sqlite3": "^0.9.16",
     "express": "^4.21.2",
+    "express-rate-limit": "^7.1.5",
     "express-session": "^1.18.1",
-    "pg": "^8.16.3"
+    "helmet": "^8.1.0",
+    "html2canvas": "^1.4.1"
   }
 }
