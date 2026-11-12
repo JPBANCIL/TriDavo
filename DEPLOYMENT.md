@@ -1,8 +1,8 @@
 # Render Deployment
 
-TRIDAVSUR keeps both application data and sessions in SQLite. This guide uses a Render Web Service with a Persistent Disk mounted at `/var/data`. Do not switch to PostgreSQL or use an ephemeral filesystem for these files.
+TRIDAVSUR stores application data and express-session sessions in PostgreSQL. It does not use a local SQLite database or require a Render Persistent Disk.
 
-## Render service
+## Render Service
 
 Create a Web Service from this repository with:
 
@@ -10,47 +10,39 @@ Create a Web Service from this repository with:
 - Build command: `npm install && npm run build`
 - Start command: `npm start`
 - Health check path: `/health`
-- Node version: 22.x
-- Persistent Disk mount path: `/var/data`
+- Node version: `22.x`
 
-Attach the disk to the service before its first production start. Render supplies `PORT`; do not hardcode a port in the service environment. The server binds to `0.0.0.0` and uses that value.
+Render supplies `PORT`; do not hardcode it. The server binds to `0.0.0.0`. Attach or provision an external PostgreSQL database and keep its credentials in Render's environment settings.
 
-## Required environment variables
-
-Set these in the Render service environment:
+## Required Environment Variables
 
 ```text
 NODE_ENV=production
-DATABASE_PATH=/var/data/tridavsur.db
-SESSION_DATABASE_PATH=/var/data/sessions.db
+DATABASE_URL=<PostgreSQL connection URL from your provider>
 SESSION_SECRET=<at-least-32-random-characters>
 ```
 
-Generate the secret with `openssl rand -base64 32` and enter it directly in Render. Do not commit it. The app exits during production startup if the secret is missing/too short or either DB path is missing, relative, or points inside `public/`.
+Generate a secret with `openssl rand -base64 32` and enter it directly in Render. Do not commit credentials. Production requires `DATABASE_URL` and a `SESSION_SECRET` of at least 32 characters. PostgreSQL TLS is enabled with provider-compatible settings by default. Use `PGSSLMODE=verify-full` where the provider certificate chain supports full verification.
 
-## Database behavior
+## Database Initialization
 
-Local defaults remain `database/tridavsur.db` and `database/sessions.db`, resolved from the project directory regardless of the launch working directory. Render paths above are both absolute and are passed to their respective SQLite connections.
+At startup the app runs the additive schema in `database/schema.sql`. It creates missing tables and indexes but does not drop, truncate, or automatically import application data. Database provisioning and the one-time SQLite import are separate tasks; follow [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md) before deploying against existing user data.
 
-The app creates parent directories before opening the files, sets owner-only permissions on newly opened database files, enables WAL and a busy timeout for both databases, and enables foreign keys for the application database. WAL/SHM files stay beside each configured database on `/var/data`.
-
-Startup uses the existing additive schema (`CREATE TABLE/INDEX IF NOT EXISTS`). It does not drop tables, delete records, copy a bundled database over the disk, or run the legacy PostgreSQL migration. Existing populated SQLite files are opened in place.
-
-Before a code/schema change, take an off-host backup using SQLite's online backup API or stop the service and copy/checkpoint the database safely. Never copy only one of a live database's WAL sidecars. Test restoring both the app DB and session DB.
-
-## Install and run locally
+## Local Install and Run
 
 ```sh
 npm install
+cp .env.example .env
 npm run build
 npm start
 ```
 
-Locally, the app is available at `http://localhost:3000` by default. `.env.example` documents the local paths. For Render, use the configured persistent-disk paths above.
+Provide local PostgreSQL connection values through `DATABASE_URL` or the `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD` variables. Do not place production credentials in the repository.
 
-## Operational limits
+## Operations
 
-- Run a single Render instance for a SQLite disk. Multi-instance scaling and shared rate-limit storage are not supported.
-- Render Persistent Disks are tied to one service instance and may affect deploy/zero-downtime behavior. Verify current Render disk limits and recovery behavior in the Render dashboard before launch.
-- Keep encrypted backups outside the attached disk, use HTTPS, restrict disk access, monitor the service, and rotate secrets if exposed.
-- File-based log rotation, external metrics, and physical-device testing are not implemented.
+- Take and test encrypted PostgreSQL backups; retain the original SQLite file until migration verification is complete.
+- Confirm `/health`, sign in with existing accounts, and exercise both coach and athlete workflows after deployment.
+- Use one shared PostgreSQL database for all service instances. Process-local rate limiting may need shared storage if horizontally scaling.
+- Monitor database connection usage; `PGPOOL_MAX` controls the per-process pool size and defaults to 10.
+- Rotate `SESSION_SECRET` if it is exposed; rotating it invalidates existing browser sessions.

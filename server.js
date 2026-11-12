@@ -6,126 +6,22 @@ const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
-const Database = require('better-sqlite3');
-const database = require('./database/database');
-
-class SqliteSessionStore extends session.Store {
-  constructor(options = {}) {
-    super();
-    this.tableName = options.table || 'sessions';
-    this.dbPath = options.db || database.resolveConfiguredPath(
-      process.env.SESSION_DATABASE_PATH,
-      path.join(__dirname, 'database', 'sessions.db')
-    );
-    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
-    this.db = new Database(this.dbPath);
-    fs.chmodSync(this.dbPath, 0o600);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('busy_timeout = 5000');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS ${this.tableName} (
-        sid TEXT PRIMARY KEY,
-        sess TEXT NOT NULL,
-        expires INTEGER
-      )
-    `);
-  }
-
-  get(sid, callback) {
-    try {
-      const row = this.db.prepare(`SELECT sess, expires FROM ${this.tableName} WHERE sid = ?`).get(sid);
-      if (!row) return callback(null, null);
-
-      const expires = Number(row.expires || 0);
-      if (expires && expires <= Date.now()) {
-        this.destroy(sid, () => callback(null, null));
-        return;
-      }
-
-      try {
-        callback(null, JSON.parse(row.sess));
-      } catch (error) {
-        callback(error);
-      }
-    } catch (error) {
-      callback(error);
-    }
-  }
-
-  set(sid, sess, callback) {
-    try {
-      const sessionJson = JSON.stringify(sess || {});
-      const expires = sess && sess.cookie && sess.cookie.expires
-        ? new Date(sess.cookie.expires).getTime()
-        : 0;
-
-      this.db.prepare(`
-        INSERT INTO ${this.tableName} (sid, sess, expires)
-        VALUES (?, ?, ?)
-        ON CONFLICT(sid) DO UPDATE SET sess = excluded.sess, expires = excluded.expires
-      `).run(sid, sessionJson, expires);
-
-      callback && callback();
-    } catch (error) {
-      callback ? callback(error) : null;
-    }
-  }
-
-  destroy(sid, callback) {
-    try {
-      this.db.prepare(`DELETE FROM ${this.tableName} WHERE sid = ?`).run(sid);
-      callback && callback();
-    } catch (error) {
-      callback ? callback(error) : null;
-    }
-  }
-
-  touch(sid, sess, callback) {
-    this.set(sid, sess, callback);
-  }
-
-  close() {
-    if (this.db && this.db.open) this.db.close();
-  }
-}
-
-const app = express();
-const publicDir = path.join(__dirname, 'public');
 if (typeof process.loadEnvFile === 'function' && fs.existsSync(path.join(__dirname, '.env'))) {
   process.loadEnvFile(path.join(__dirname, '.env'));
 }
+const database = require('./database/database');
+const PostgresSessionStore = require('./database/session-store');
+
+const app = express();
+const publicDir = path.join(__dirname, 'public');
 const isProduction = process.env.NODE_ENV === 'production';
-function configuredDatabasePath(variable, defaultPath) {
-  const configured = process.env[variable];
-  if (isProduction && !configured) throw new Error(`${variable} must be configured in production.`);
-  if (isProduction && !path.isAbsolute(configured)) throw new Error(`${variable} must be an absolute path in production.`);
-  return database.resolveConfiguredPath(configured, defaultPath);
-}
-
-const appDatabasePath = configuredDatabasePath('DATABASE_PATH', path.join(__dirname, 'database', 'tridavsur.db'));
-const sessionDatabasePath = configuredDatabasePath('SESSION_DATABASE_PATH', path.join(__dirname, 'database', 'sessions.db'));
+const asyncRoute = (handler) => (request, response, next) => Promise.resolve(handler(request, response, next)).catch(next);
+if (isProduction && !process.env.DATABASE_URL) throw new Error('DATABASE_URL must be configured in production.');
 const sessionSecret = process.env.SESSION_SECRET || (isProduction ? '' : 'tridavsur-local-secret');
-
-function isWithinDirectory(filePath, directoryPath) {
-  const relativePath = path.relative(directoryPath, filePath);
-  return relativePath === '' || (relativePath !== '..' && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath));
-}
-
-for (const [variable, filePath] of [['DATABASE_PATH', appDatabasePath], ['SESSION_DATABASE_PATH', sessionDatabasePath]]) {
-  if (isWithinDirectory(filePath, publicDir)) {
-    throw new Error(`${variable} must be outside the publicly served directory.`);
-  }
-}
 
 if (isProduction && sessionSecret.length < 32) {
   throw new Error('SESSION_SECRET must contain at least 32 characters in production.');
 }
-
-fs.mkdirSync(path.dirname(appDatabasePath), { recursive: true });
-fs.mkdirSync(path.dirname(sessionDatabasePath), { recursive: true });
-
-process.env.DATABASE_PATH = appDatabasePath;
-database.initialize();
 
 const DAY_ORDER = {
   Monday: 1,
@@ -159,7 +55,7 @@ app.use(helmet({
 }));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: false }));
-const sessionStore = new SqliteSessionStore({ db: sessionDatabasePath, table: 'sessions' });
+const sessionStore = new PostgresSessionStore();
 app.use(session({
   store: sessionStore,
   secret: sessionSecret,
@@ -201,10 +97,14 @@ const authLimiter = rateLimit({
 });
 
 app.use('/api', async (request, response, next) => {
-  if (request.session.userId) {
-    request.user = database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [request.session.userId]);
+  try {
+    if (request.session.userId) {
+      request.user = await database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [request.session.userId]);
+    }
+    next();
+  } catch (error) {
+    next(error);
   }
-  next();
 });
 
 function publicUser(user) {
@@ -243,22 +143,22 @@ function isValidUserRole(value) {
   return value === 'coach' || value === 'athlete';
 }
 
-function addAuditLog(actorUserId, action, resourceType, resourceId, outcome, metadata = {}) {
+async function addAuditLog(actorUserId, action, resourceType, resourceId, outcome, metadata = {}) {
   try {
-    database.run(
+    await database.run(
       'INSERT INTO audit_logs (actor_user_id, action, resource_type, resource_id, outcome, metadata) VALUES (?, ?, ?, ?, ?, ?)',
       [actorUserId || null, action, resourceType || null, resourceId || null, outcome || 'ok', JSON.stringify(metadata || {})]
     );
   } catch (error) {
-    console.warn('Audit log failed:', error.message);
+    console.warn('Audit log write failed.');
   }
 }
 
-function getProgramById(id) {
+async function getProgramById(id) {
   return database.get('SELECT * FROM programs WHERE id = ?', [id]);
 }
 
-function getCoachRelationship(coachId, athleteId) {
+async function getCoachRelationship(coachId, athleteId) {
   return database.get(
     "SELECT id FROM coach_applications WHERE coach_id = ? AND athlete_id = ? AND status = 'accepted'",
     [coachId, athleteId]
@@ -283,7 +183,7 @@ function serializeProgram(program) {
   };
 }
 
-function listProgramSessions(programId) {
+async function listProgramSessions(programId) {
   return database.all(`
     SELECT ps.*, pw.week_number
     FROM program_sessions ps
@@ -294,7 +194,7 @@ function listProgramSessions(programId) {
   `, [programId]);
 }
 
-function listAssignmentSessions(assignmentId) {
+async function listAssignmentSessions(assignmentId) {
   return database.all(`
     SELECT *
     FROM assignment_sessions
@@ -326,18 +226,18 @@ function sanitizeProgramSession(session) {
   };
 }
 
-function cloneAssignmentSessions(programId, assignmentId) {
-  const sourceSessions = listProgramSessions(programId);
+async function cloneAssignmentSessions(programId, assignmentId) {
+  const sourceSessions = await listProgramSessions(programId);
   const insertSql = `
     INSERT INTO assignment_sessions (
       assignment_id, source_session_id, week_number, day_of_week, session_period,
       title, sport, description, duration_minutes, distance_km, intensity, notes,
       completed, completed_at, athlete_completion_notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, '')
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, NULL, '')
   `;
 
-  sourceSessions.forEach((session) => {
-    database.run(insertSql, [
+  for (const session of sourceSessions) {
+    await database.run(insertSql, [
       assignmentId,
       session.id,
       session.week_number,
@@ -351,7 +251,7 @@ function cloneAssignmentSessions(programId, assignmentId) {
       session.intensity,
       session.notes
     ]);
-  });
+  }
 }
 
 async function createProgramForUser(request, response) {
@@ -437,30 +337,30 @@ async function createProgramForUser(request, response) {
     return response.status(400).json({ message: 'Program weeks must be numbered consecutively from week 1.' });
   }
 
-  const programRecord = database.transaction(() => {
-    const result = database.run(
-      'INSERT INTO programs (owner_user_id, coach_id, athlete_id, name, sport, goal, description, duration_weeks, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  const programRecord = await database.transaction(async () => {
+    const result = await database.run(
+      'INSERT INTO programs (owner_user_id, coach_id, athlete_id, name, sport, goal, description, duration_weeks, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
       [user.id, user.role === 'coach' ? user.id : null, user.role === 'athlete' ? user.id : null, fullName, sport, goal, description, durationWeeks, startDate]
     );
 
-    const programId = result.lastInsertRowid;
-    normalizedWeeks.forEach((week) => {
-      const weekResult = database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?)', [programId, week.week_number]);
-      const weekId = weekResult.lastInsertRowid;
-      week.sessions.forEach((session) => {
-        database.run(
+    const programId = result.rows[0].id;
+    for (const week of normalizedWeeks) {
+      const weekResult = await database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?) RETURNING id', [programId, week.week_number]);
+      const weekId = weekResult.rows[0].id;
+      for (const session of week.sessions) {
+        await database.run(
           'INSERT INTO program_sessions (program_id, week_id, day_of_week, session_period, title, sport, description, duration_minutes, distance_km, intensity, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
           [programId, weekId, session.day_of_week, session.session_period, session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes]
         );
-      });
-    });
+      }
+    }
 
     return { programId, weeks: normalizedWeeks };
   });
 
   const programResult = programRecord;
-  const storedProgram = getProgramById(programResult.programId);
-  addAuditLog(user.id, 'program_created', 'program', storedProgram.id, 'success', { sport: storedProgram.sport });
+  const storedProgram = await getProgramById(programResult.programId);
+  await addAuditLog(user.id, 'program_created', 'program', storedProgram.id, 'success', { sport: storedProgram.sport });
   return response.status(201).json({ message: 'Program saved.', program: serializeProgram(storedProgram) });
 }
 
@@ -476,18 +376,16 @@ app.post('/api/auth/register', authLimiter, async (request, response) => {
       return response.status(400).json({ message: 'Provide a name, valid email, password with at least 8 characters including a letter and number, and an account role.' });
     }
 
-    const existingUser = database.get('SELECT id FROM users WHERE LOWER(email) = ?', [email]);
-    if (existingUser) {
+    const passwordHash = await bcrypt.hash(password, 10);
+    const result = await database.run(
+      'INSERT INTO users (full_name, email, password_hash, role) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id',
+      [fullName, email, passwordHash, role]
+    );
+    if (!result.rows[0]) {
       return response.status(409).json({ message: 'An account with that email already exists.' });
     }
 
-    const passwordHash = await bcrypt.hash(password, 10);
-    const result = database.run(
-      'INSERT INTO users (full_name, email, password_hash, role) VALUES (?, ?, ?, ?)',
-      [fullName, email, passwordHash, role]
-    );
-
-    const user = database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [result.lastInsertRowid]);
+    const user = await database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [result.rows[0].id]);
     request.session.regenerate((error) => {
       if (error) {
         return response.status(500).json({ message: 'Could not create your session.' });
@@ -502,7 +400,7 @@ app.post('/api/auth/register', authLimiter, async (request, response) => {
       });
     });
   } catch (error) {
-    console.error('Register failed:', error);
+    console.error('Register failed.');
     response.status(500).json({ message: 'Could not create your account.' });
   }
 });
@@ -513,7 +411,7 @@ app.post('/api/auth/login', authLimiter, async (request, response) => {
     const email = normalizeEmail(body.email);
     const password = String(body.password || '');
 
-    const user = database.get('SELECT * FROM users WHERE LOWER(email) = ?', [email]);
+    const user = await database.get('SELECT * FROM users WHERE LOWER(email) = ?', [email]);
     if (!user) {
       addAuditLog(null, 'login_failed', 'user', null, 'denied', { reason: 'unknown_account' });
       return response.status(401).json({ message: 'Email or password is incorrect.' });
@@ -540,18 +438,16 @@ app.post('/api/auth/login', authLimiter, async (request, response) => {
       });
     });
   } catch (error) {
-    console.error('Login failed:', error);
+    console.error('Login failed.');
     response.status(500).json({ message: 'Could not log you in.' });
   }
 });
 
-app.post('/api/auth/logout', requireLogin, (request, response) => {
+app.post('/api/auth/logout', requireLogin, asyncRoute(async (request, response) => {
   const userId = request.user.id;
-  request.session.destroy((error) => {
-    if (error) {
-      return response.status(500).json({ message: 'Could not log you out securely.' });
-    }
-    addAuditLog(userId, 'logout', 'session', userId, 'success');
+  try {
+    await new Promise((resolve, reject) => request.session.destroy((error) => error ? reject(error) : resolve()));
+    await addAuditLog(userId, 'logout', 'session', userId, 'success');
     response.clearCookie('connect.sid', {
       httpOnly: true,
       sameSite: 'lax',
@@ -559,25 +455,27 @@ app.post('/api/auth/logout', requireLogin, (request, response) => {
       path: '/',
     });
     response.json({ message: 'Logged out.' });
-  });
-});
+  } catch {
+    response.status(500).json({ message: 'Could not log you out securely.' });
+  }
+}));
 
-app.get('/api/auth/me', (request, response) => {
+app.get('/api/auth/me', asyncRoute(async (request, response) => {
   if (!request.session.userId) {
     return response.json({ user: null });
   }
-  const user = database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [request.session.userId]);
+  const user = await database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [request.session.userId]);
   response.json({ user: publicUser(user) });
-});
+}));
 
-app.get('/api/coaches', requireLogin, (request, response) => {
-  const coaches = database.all('SELECT id, full_name, role FROM users WHERE role = ?', ['coach']);
+app.get('/api/coaches', requireLogin, asyncRoute(async (request, response) => {
+  const coaches = await database.all('SELECT id, full_name, role FROM users WHERE role = ?', ['coach']);
   response.json({ coaches });
-});
+}));
 
-app.get('/api/coach-applications', requireLogin, (request, response) => {
+app.get('/api/coach-applications', requireLogin, asyncRoute(async (request, response) => {
   if (request.user.role === 'coach') {
-    const applications = database.all(`
+    const applications = await database.all(`
       SELECT ca.*, u.full_name AS athlete_name, u.email AS athlete_email
       FROM coach_applications ca
       JOIN users u ON u.id = ca.athlete_id
@@ -588,7 +486,7 @@ app.get('/api/coach-applications', requireLogin, (request, response) => {
   }
 
   if (request.user.role === 'athlete') {
-    const applications = database.all(`
+    const applications = await database.all(`
       SELECT ca.*, u.full_name AS coach_name, u.email AS coach_email
       FROM coach_applications ca
       JOIN users u ON u.id = ca.coach_id
@@ -599,9 +497,9 @@ app.get('/api/coach-applications', requireLogin, (request, response) => {
   }
 
   return response.status(403).json({ message: 'Unsupported role.' });
-});
+}));
 
-app.post('/api/coach-applications', requireLogin, (request, response) => {
+app.post('/api/coach-applications', requireLogin, asyncRoute(async (request, response) => {
   if (request.user.role !== 'athlete') {
     return response.status(403).json({ message: 'Only athletes can submit coach applications.' });
   }
@@ -617,12 +515,12 @@ app.post('/api/coach-applications', requireLogin, (request, response) => {
     return response.status(400).json({ message: 'Application messages must be 1000 characters or fewer.' });
   }
 
-  const coach = database.get('SELECT id, full_name, role FROM users WHERE id = ? AND role = ?', [coachId, 'coach']);
+  const coach = await database.get('SELECT id, full_name, role FROM users WHERE id = ? AND role = ?', [coachId, 'coach']);
   if (!coach) {
     return response.status(404).json({ message: 'Coach not found.' });
   }
 
-  const duplicate = database.get(
+  const duplicate = await database.get(
     "SELECT id FROM coach_applications WHERE coach_id = ? AND athlete_id = ? AND status = 'pending'",
     [coachId, request.user.id]
   );
@@ -630,20 +528,23 @@ app.post('/api/coach-applications', requireLogin, (request, response) => {
   if (duplicate) {
     return response.status(409).json({ message: 'A pending application already exists for this coach.' });
   }
-  if (getCoachRelationship(coachId, request.user.id)) {
+  if (await getCoachRelationship(coachId, request.user.id)) {
     return response.status(409).json({ message: 'You are already connected with this coach.' });
   }
 
-  const result = database.run(
-    'INSERT INTO coach_applications (coach_id, athlete_id, message, status) VALUES (?, ?, ?, ?)',
+  const result = await database.run(
+    'INSERT INTO coach_applications (coach_id, athlete_id, message, status) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id',
     [coachId, request.user.id, message, 'pending']
   );
+  if (!result.rows[0]) {
+    return response.status(409).json({ message: 'A pending application already exists for this coach.' });
+  }
 
-  addAuditLog(request.user.id, 'coach_application_submitted', 'coach_application', result.lastInsertRowid, 'success', { coach_id: coachId });
-  response.status(201).json({ message: 'Application submitted.', application: { id: result.lastInsertRowid, coach_id: coachId, athlete_id: request.user.id, status: 'pending' } });
-});
+  await addAuditLog(request.user.id, 'coach_application_submitted', 'coach_application', result.rows[0].id, 'success', { coach_id: coachId });
+  response.status(201).json({ message: 'Application submitted.', application: { id: result.rows[0].id, coach_id: coachId, athlete_id: request.user.id, status: 'pending' } });
+}));
 
-app.put('/api/coach-applications/:id', requireLogin, (request, response) => {
+app.put('/api/coach-applications/:id', requireLogin, asyncRoute(async (request, response) => {
   if (request.user.role !== 'coach') {
     return response.status(403).json({ message: 'Only coaches can manage applications.' });
   }
@@ -653,7 +554,7 @@ app.put('/api/coach-applications/:id', requireLogin, (request, response) => {
     return response.status(400).json({ message: 'Use accepted or rejected status.' });
   }
 
-  const application = database.get('SELECT * FROM coach_applications WHERE id = ?', [request.params.id]);
+  const application = await database.get('SELECT * FROM coach_applications WHERE id = ?', [request.params.id]);
   if (!application) {
     return response.status(404).json({ message: 'Application not found.' });
   }
@@ -664,34 +565,34 @@ app.put('/api/coach-applications/:id', requireLogin, (request, response) => {
     return response.status(409).json({ message: 'Only pending applications can be changed.' });
   }
 
-  database.run('UPDATE coach_applications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [status, request.params.id]);
-  addAuditLog(request.user.id, `application_${status}`, 'coach_application', application.id, 'success', { athlete_id: application.athlete_id });
+  await database.run('UPDATE coach_applications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [status, request.params.id]);
+  await addAuditLog(request.user.id, `application_${status}`, 'coach_application', application.id, 'success', { athlete_id: application.athlete_id });
   response.json({ message: `Application ${status}.` });
-});
+}));
 
-app.get('/api/coach/summary', requireLogin, requireRole('coach'), (request, response) => {
-  const acceptedAthletes = database.get(
+app.get('/api/coach/summary', requireLogin, requireRole('coach'), asyncRoute(async (request, response) => {
+  const acceptedAthletes = (await database.get(
     "SELECT COUNT(DISTINCT athlete_id) AS count FROM coach_applications WHERE coach_id = ? AND status = 'accepted'",
     [request.user.id]
-  ).count;
-  const pendingApplications = database.get(
+  )).count;
+  const pendingApplications = (await database.get(
     "SELECT COUNT(*) AS count FROM coach_applications WHERE coach_id = ? AND status = 'pending'",
     [request.user.id]
-  ).count;
-  const programs = database.get('SELECT COUNT(*) AS count FROM programs WHERE owner_user_id = ? AND coach_id = ?', [request.user.id, request.user.id]).count;
-  const assignments = database.get(
+  )).count;
+  const programs = (await database.get('SELECT COUNT(*) AS count FROM programs WHERE owner_user_id = ? AND coach_id = ?', [request.user.id, request.user.id])).count;
+  const assignments = (await database.get(
     "SELECT COUNT(*) AS count FROM program_assignments WHERE coach_id = ? AND status = 'active'",
     [request.user.id]
-  ).count;
-  const progress = database.get(`
+  )).count;
+  const progress = await database.get(`
     SELECT COUNT(ass.id) AS total_workouts,
-      COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
+      COALESCE(SUM(CASE WHEN ass.completed IS TRUE AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
     FROM program_assignments pa
     JOIN assignment_sessions ass ON ass.assignment_id = pa.id
     WHERE pa.coach_id = ? AND pa.status = 'active'
       AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest'
   `, [request.user.id]);
-  const recentActivity = database.all(`
+  const recentActivity = await database.all(`
     SELECT action, resource_type, resource_id, outcome, created_at
     FROM (
       SELECT action, resource_type, resource_id, outcome, created_at
@@ -702,8 +603,8 @@ app.get('/api/coach/summary', requireLogin, requireRole('coach'), (request, resp
         ass.id AS resource_id, 'success' AS outcome, ass.completed_at AS created_at
       FROM assignment_sessions ass
       JOIN program_assignments pa ON pa.id = ass.assignment_id
-      WHERE pa.coach_id = ? AND pa.status = 'active' AND ass.completed = 1
-    )
+      WHERE pa.coach_id = ? AND pa.status = 'active' AND ass.completed IS TRUE
+    ) recent
     ORDER BY created_at DESC, resource_id DESC
     LIMIT 8
   `, [request.user.id, request.user.id]);
@@ -717,24 +618,24 @@ app.get('/api/coach/summary', requireLogin, requireRole('coach'), (request, resp
     completed: progress.completed,
     recent_activity: recentActivity,
   });
-});
+}));
 
-app.get('/api/athlete/summary', requireLogin, requireRole('athlete'), (request, response) => {
-  const progress = database.get(`
+app.get('/api/athlete/summary', requireLogin, requireRole('athlete'), asyncRoute(async (request, response) => {
+  const progress = await database.get(`
     SELECT COUNT(ass.id) AS total_workouts,
-      COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
+      COALESCE(SUM(CASE WHEN ass.completed IS TRUE AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
     FROM program_assignments pa
     JOIN assignment_sessions ass ON ass.assignment_id = pa.id
     WHERE pa.athlete_id = ? AND pa.status = 'active'
       AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest'
   `, [request.user.id]);
-  const weekly = database.get(`
+  const weekly = await database.get(`
     SELECT COUNT(*) AS completed
     FROM assignment_sessions ass
     JOIN program_assignments pa ON pa.id = ass.assignment_id
-    WHERE pa.athlete_id = ? AND pa.status = 'active' AND ass.completed = 1
+    WHERE pa.athlete_id = ? AND pa.status = 'active' AND ass.completed IS TRUE
       AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest'
-      AND ass.completed_at >= datetime('now', '-7 days')
+      AND ass.completed_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'
   `, [request.user.id]);
   response.json({
     total_workouts: progress.total_workouts,
@@ -742,44 +643,57 @@ app.get('/api/athlete/summary', requireLogin, requireRole('athlete'), (request, 
     completed_this_week: weekly.completed,
     completion_rate: progress.total_workouts ? Math.round(progress.completed / progress.total_workouts * 100) : 0,
   });
-});
+}));
 
-app.get('/api/athletes', requireLogin, requireRole('coach'), (request, response) => {
-  const athletes = database.all(`
+app.get('/api/athletes', requireLogin, requireRole('coach'), asyncRoute(async (request, response) => {
+  const athletes = await database.all(`
+    WITH latest_assignments AS (
+      SELECT athlete_id, MAX(assigned_at) AS assigned_at
+      FROM program_assignments
+      WHERE coach_id = ? AND status = 'active'
+      GROUP BY athlete_id
+    ), athlete_progress AS (
+      SELECT pa.athlete_id,
+        COUNT(CASE WHEN LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN ass.id END) AS total_workouts,
+        COUNT(CASE WHEN ass.completed IS TRUE AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN ass.id END) AS completed_workouts,
+        MAX(CASE WHEN ass.completed IS TRUE THEN ass.completed_at END) AS last_training_activity
+      FROM program_assignments pa
+      LEFT JOIN assignment_sessions ass ON ass.assignment_id = pa.id
+      WHERE pa.coach_id = ? AND pa.status = 'active'
+      GROUP BY pa.athlete_id
+    )
     SELECT u.id, u.full_name, u.email, ca.status, MAX(ca.updated_at) AS last_updated,
-      (SELECT p.name FROM program_assignments pa JOIN programs p ON p.id = pa.program_id
-        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active'
-        ORDER BY pa.assigned_at DESC LIMIT 1) AS current_program,
-      (SELECT COUNT(ass.id) FROM program_assignments pa JOIN assignment_sessions ass ON ass.assignment_id = pa.id
-        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active'
-          AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest') AS total_workouts,
-      (SELECT COUNT(ass.id) FROM program_assignments pa JOIN assignment_sessions ass ON ass.assignment_id = pa.id
-        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active' AND ass.completed = 1
-          AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest') AS completed_workouts,
-      (SELECT MAX(ass.completed_at) FROM program_assignments pa JOIN assignment_sessions ass ON ass.assignment_id = pa.id
-        WHERE pa.athlete_id = u.id AND pa.coach_id = ? AND pa.status = 'active' AND ass.completed = 1) AS last_training_activity
+      p.name AS current_program,
+      COALESCE(ap.total_workouts, 0) AS total_workouts,
+      COALESCE(ap.completed_workouts, 0) AS completed_workouts,
+      ap.last_training_activity
     FROM coach_applications ca
     JOIN users u ON u.id = ca.athlete_id
+    LEFT JOIN latest_assignments la ON la.athlete_id = u.id
+    LEFT JOIN program_assignments latest_pa ON latest_pa.athlete_id = la.athlete_id AND latest_pa.coach_id = ?
+      AND latest_pa.status = 'active' AND latest_pa.assigned_at = la.assigned_at
+    LEFT JOIN programs p ON p.id = latest_pa.program_id
+    LEFT JOIN athlete_progress ap ON ap.athlete_id = u.id
     WHERE ca.coach_id = ? AND ca.status = 'accepted'
-    GROUP BY u.id, u.full_name, u.email, ca.status
+    GROUP BY u.id, u.full_name, u.email, ca.status, p.name, ap.total_workouts, ap.completed_workouts, ap.last_training_activity
     ORDER BY u.full_name ASC
-  `, [request.user.id, request.user.id, request.user.id, request.user.id, request.user.id]);
+  `, [request.user.id, request.user.id, request.user.id, request.user.id]);
   response.json({ athletes });
-});
+}));
 
-app.get('/api/athletes/:id', requireLogin, requireRole('coach'), (request, response) => {
+app.get('/api/athletes/:id', requireLogin, requireRole('coach'), asyncRoute(async (request, response) => {
   const athleteId = Number(request.params.id);
   if (!Number.isSafeInteger(athleteId) || athleteId < 1) return response.status(400).json({ message: 'Select a valid athlete.' });
-  const relationship = getCoachRelationship(request.user.id, athleteId);
+  const relationship = await getCoachRelationship(request.user.id, athleteId);
   if (!relationship) return response.status(404).json({ message: 'Athlete not found in your roster.' });
 
-  const athlete = database.get('SELECT id, full_name, email, created_at FROM users WHERE id = ? AND role = ?', [athleteId, 'athlete']);
+  const athlete = await database.get('SELECT id, full_name, email, created_at FROM users WHERE id = ? AND role = ?', [athleteId, 'athlete']);
   if (!athlete) return response.status(404).json({ message: 'Athlete not found in your roster.' });
 
-  const assignments = database.all(`
+  const assignments = await database.all(`
     SELECT pa.id AS assignment_id, pa.status, pa.assigned_at, p.id AS program_id, p.name, p.sport, p.goal,
       COUNT(CASE WHEN LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN ass.id END) AS total_workouts,
-      COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed_workouts,
+      COALESCE(SUM(CASE WHEN ass.completed IS TRUE AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed_workouts,
       MAX(ass.completed_at) AS last_training_activity
     FROM program_assignments pa
     JOIN programs p ON p.id = pa.program_id
@@ -788,23 +702,23 @@ app.get('/api/athletes/:id', requireLogin, requireRole('coach'), (request, respo
     GROUP BY pa.id, p.id
     ORDER BY pa.assigned_at DESC
   `, [request.user.id, athleteId]);
-  const summaries = assignments.map((assignment) => ({
+  const summaries = await Promise.all(assignments.map(async (assignment) => ({
     ...assignment,
     completion_rate: assignment.total_workouts ? Math.round(assignment.completed_workouts / assignment.total_workouts * 100) : 0,
-    sessions: listAssignmentSessions(assignment.assignment_id).map(sanitizeProgramSession),
-  }));
+    sessions: (await listAssignmentSessions(assignment.assignment_id)).map(sanitizeProgramSession),
+  })));
 
   response.json({ athlete: publicUser(athlete), assignments: summaries });
-});
+}));
 
-app.get('/api/programs', requireLogin, (request, response) => {
+app.get('/api/programs', requireLogin, asyncRoute(async (request, response) => {
   if (request.user.role === 'coach') {
-    const ownPrograms = database.all('SELECT * FROM programs WHERE owner_user_id = ? ORDER BY created_at DESC', [request.user.id]);
+    const ownPrograms = await database.all('SELECT * FROM programs WHERE owner_user_id = ? ORDER BY created_at DESC', [request.user.id]);
     return response.json({ programs: ownPrograms.map(serializeProgram) });
   }
 
-  const personalPrograms = database.all('SELECT * FROM programs WHERE owner_user_id = ? AND athlete_id = ? ORDER BY created_at DESC', [request.user.id, request.user.id]);
-  const assignedPrograms = database.all(`
+  const personalPrograms = await database.all('SELECT * FROM programs WHERE owner_user_id = ? AND athlete_id = ? ORDER BY created_at DESC', [request.user.id, request.user.id]);
+  const assignedPrograms = await database.all(`
     SELECT p.*, pa.id AS assignment_id
     FROM program_assignments pa
     JOIN programs p ON p.id = pa.program_id
@@ -817,13 +731,13 @@ app.get('/api/programs', requireLogin, (request, response) => {
     assignment_id: program.assignment_id
   }))];
   response.json({ programs: combined });
-});
+}));
 
-app.post('/api/programs', requireLogin, async (request, response) => {
+app.post('/api/programs', requireLogin, asyncRoute(async (request, response) => {
   await createProgramForUser(request, response);
-});
+}));
 
-app.post('/api/programs/:id/assignments', requireLogin, requireRole('coach'), (request, response) => {
+app.post('/api/programs/:id/assignments', requireLogin, requireRole('coach'), asyncRoute(async (request, response) => {
   const programId = Number(request.params.id);
   const athleteIds = request.body && request.body.athlete_ids;
 
@@ -834,7 +748,7 @@ app.post('/api/programs/:id/assignments', requireLogin, requireRole('coach'), (r
     return response.status(400).json({ message: 'Select between 1 and 100 athletes.' });
   }
 
-  const program = getProgramById(programId);
+  const program = await getProgramById(programId);
   if (!program) {
     return response.status(404).json({ message: 'Program not found.' });
   }
@@ -846,52 +760,53 @@ app.post('/api/programs/:id/assignments', requireLogin, requireRole('coach'), (r
   const eligibleAthleteIds = [];
   const seenAthleteIds = new Set();
 
-  athleteIds.forEach((value) => {
+  for (const value of athleteIds) {
     const athleteId = Number(value);
     if (!Number.isSafeInteger(athleteId) || athleteId < 1) {
       results.push({ athlete_id: value, status: 'failed', reason: 'invalid_id' });
-      return;
+      continue;
     }
     if (seenAthleteIds.has(athleteId)) {
       results.push({ athlete_id: athleteId, status: 'skipped', reason: 'duplicate_selection' });
-      return;
+      continue;
     }
     seenAthleteIds.add(athleteId);
 
-    if (!getCoachRelationship(request.user.id, athleteId)) {
+    if (!await getCoachRelationship(request.user.id, athleteId)) {
       results.push({ athlete_id: athleteId, status: 'failed', reason: 'not_eligible' });
-      return;
+      continue;
     }
 
-    const existing = database.get(
+    const existing = await database.get(
       "SELECT id FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = 'active'",
       [programId, athleteId]
     );
     if (existing) {
       results.push({ athlete_id: athleteId, status: 'skipped', reason: 'already_assigned' });
-      return;
+      continue;
     }
 
     eligibleAthleteIds.push(athleteId);
-  });
+  }
 
-  database.transaction(() => {
-    eligibleAthleteIds.forEach((athleteId) => {
-      const assignmentResult = database.run(
-        'INSERT INTO program_assignments (program_id, coach_id, athlete_id, status) VALUES (?, ?, ?, ?)',
+  await database.transaction(async () => {
+    for (const athleteId of eligibleAthleteIds) {
+      const assignmentResult = await database.run(
+        'INSERT INTO program_assignments (program_id, coach_id, athlete_id, status) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id',
         [programId, request.user.id, athleteId, 'active']
       );
-      cloneAssignmentSessions(programId, assignmentResult.lastInsertRowid);
-      results.push({ athlete_id: athleteId, assignment_id: assignmentResult.lastInsertRowid, status: 'assigned' });
-    });
+      if (!assignmentResult.rows[0]) {
+        results.push({ athlete_id: athleteId, status: 'skipped', reason: 'already_assigned' });
+        continue;
+      }
+      const assignmentId = assignmentResult.rows[0].id;
+      await cloneAssignmentSessions(programId, assignmentId);
+      results.push({ athlete_id: athleteId, assignment_id: assignmentId, status: 'assigned' });
+    }
   });
-  eligibleAthleteIds.forEach((athleteId) => {
-    const assignment = database.get(
-      "SELECT id FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = 'active'",
-      [programId, athleteId]
-    );
-    addAuditLog(request.user.id, 'program_assigned', 'program_assignment', assignment.id, 'success', { athlete_id: athleteId, program_id: programId });
-  });
+  for (const result of results.filter((entry) => entry.status === 'assigned')) {
+    await addAuditLog(request.user.id, 'program_assigned', 'program_assignment', result.assignment_id, 'success', { athlete_id: result.athlete_id, program_id: programId });
+  }
 
   const successful = results.filter((result) => result.status === 'assigned').length;
   const skipped = results.filter((result) => result.status === 'skipped').length;
@@ -903,11 +818,11 @@ app.post('/api/programs/:id/assignments', requireLogin, requireRole('coach'), (r
     failed,
     results
   });
-});
+}));
 
-app.put('/api/programs/:id', requireLogin, (request, response) => {
+app.put('/api/programs/:id', requireLogin, asyncRoute(async (request, response) => {
   const programId = Number(request.params.id);
-  const program = getProgramById(programId);
+  const program = await getProgramById(programId);
   if (!program) return response.status(404).json({ message: 'Program not found.' });
   if (program.owner_user_id !== request.user.id) {
     return response.status(403).json({ message: 'You can only edit programs you own.' });
@@ -984,126 +899,131 @@ app.put('/api/programs/:id', requireLogin, (request, response) => {
   }
 
   const startDate = body.start_date ? String(body.start_date).slice(0, 10) : null;
-  database.transaction(() => {
-    database.run(
+  await database.transaction(async () => {
+    await database.run(
       'UPDATE programs SET name = ?, sport = ?, goal = ?, description = ?, duration_weeks = ?, start_date = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
       [name, sport, goal, description, durationWeeks, startDate, programId]
     );
-    const existingWeeks = new Map(database.all('SELECT id, week_number FROM program_weeks WHERE program_id = ?', [programId]).map((week) => [week.week_number, week.id]));
+    const existingWeeks = new Map((await database.all('SELECT id, week_number FROM program_weeks WHERE program_id = ?', [programId])).map((week) => [week.week_number, week.id]));
     const retainedWeekIds = new Set();
 
-    normalizedWeeks.forEach((week) => {
+    for (const week of normalizedWeeks) {
       let weekId = existingWeeks.get(week.week_number);
       if (!weekId) {
-        weekId = database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?)', [programId, week.week_number]).lastInsertRowid;
+        const insertedWeek = await database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?) RETURNING id', [programId, week.week_number]);
+        weekId = insertedWeek.rows[0].id;
       }
       retainedWeekIds.add(weekId);
 
       const desiredSlots = new Set();
-      week.sessions.forEach((session) => {
+      for (const session of week.sessions) {
         const slot = `${session.day_of_week}:${session.session_period}`;
         desiredSlots.add(slot);
-        const existingSession = database.get(
+        const existingSession = await database.get(
           'SELECT id FROM program_sessions WHERE week_id = ? AND day_of_week = ? AND session_period = ?',
           [weekId, session.day_of_week, session.session_period]
         );
         if (existingSession) {
-          database.run(
+          await database.run(
             'UPDATE program_sessions SET title = ?, sport = ?, description = ?, duration_minutes = ?, distance_km = ?, intensity = ?, notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
             [session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes, existingSession.id]
           );
         } else {
-          database.run(
+          await database.run(
             'INSERT INTO program_sessions (program_id, week_id, day_of_week, session_period, title, sport, description, duration_minutes, distance_km, intensity, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
             [programId, weekId, session.day_of_week, session.session_period, session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes]
           );
         }
-      });
+      }
 
-      database.all('SELECT id, day_of_week, session_period FROM program_sessions WHERE week_id = ?', [weekId])
-        .filter((session) => !desiredSlots.has(`${session.day_of_week}:${session.session_period}`))
-        .forEach((session) => database.run('DELETE FROM program_sessions WHERE id = ?', [session.id]));
-    });
+      const storedSessions = await database.all('SELECT id, day_of_week, session_period FROM program_sessions WHERE week_id = ?', [weekId]);
+      for (const session of storedSessions.filter((entry) => !desiredSlots.has(`${entry.day_of_week}:${entry.session_period}`))) {
+        await database.run('DELETE FROM program_sessions WHERE id = ?', [session.id]);
+      }
+    }
 
-    existingWeeks.forEach((weekId) => {
-      if (!retainedWeekIds.has(weekId)) database.run('DELETE FROM program_weeks WHERE id = ?', [weekId]);
-    });
+    for (const weekId of existingWeeks.values()) {
+      if (!retainedWeekIds.has(weekId)) await database.run('DELETE FROM program_weeks WHERE id = ?', [weekId]);
+    }
   });
 
-  addAuditLog(request.user.id, 'program_updated', 'program', programId, 'success', { duration_weeks: durationWeeks });
-  response.json({ message: 'Program updated. Existing athlete assignments were not changed.', program: serializeProgram(getProgramById(programId)) });
-});
+  await addAuditLog(request.user.id, 'program_updated', 'program', programId, 'success', { duration_weeks: durationWeeks });
+  response.json({ message: 'Program updated. Existing athlete assignments were not changed.', program: serializeProgram(await getProgramById(programId)) });
+}));
 
-app.post('/api/programs/:id/duplicate', requireLogin, (request, response) => {
+app.post('/api/programs/:id/duplicate', requireLogin, asyncRoute(async (request, response) => {
   const programId = Number(request.params.id);
-  const source = getProgramById(programId);
+  const source = await getProgramById(programId);
   if (!source) return response.status(404).json({ message: 'Program not found.' });
   if (source.owner_user_id !== request.user.id) {
     return response.status(403).json({ message: 'You can only duplicate programs you own.' });
   }
 
-  const copy = database.transaction(() => {
-    const inserted = database.run(
-      'INSERT INTO programs (owner_user_id, coach_id, athlete_id, name, sport, goal, description, duration_weeks, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  const copy = await database.transaction(async () => {
+    const inserted = await database.run(
+      'INSERT INTO programs (owner_user_id, coach_id, athlete_id, name, sport, goal, description, duration_weeks, start_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id',
       [request.user.id, request.user.role === 'coach' ? request.user.id : null, request.user.role === 'athlete' ? request.user.id : null, `${source.name} copy`, source.sport, source.goal, source.description, source.duration_weeks, source.start_date]
     );
-    const copyId = inserted.lastInsertRowid;
-    const sourceWeeks = database.all('SELECT * FROM program_weeks WHERE program_id = ? ORDER BY week_number', [programId]);
+    const copyId = inserted.rows[0].id;
+    const sourceWeeks = await database.all('SELECT * FROM program_weeks WHERE program_id = ? ORDER BY week_number', [programId]);
 
-    sourceWeeks.forEach((week) => {
-      const copiedWeek = database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?)', [copyId, week.week_number]);
-      const sessions = database.all('SELECT * FROM program_sessions WHERE week_id = ?', [week.id]);
-      sessions.forEach((session) => {
-        database.run(
+    for (const week of sourceWeeks) {
+      const copiedWeek = await database.run('INSERT INTO program_weeks (program_id, week_number) VALUES (?, ?) RETURNING id', [copyId, week.week_number]);
+      const sessions = await database.all('SELECT * FROM program_sessions WHERE week_id = ?', [week.id]);
+      for (const session of sessions) {
+        await database.run(
           'INSERT INTO program_sessions (program_id, week_id, day_of_week, session_period, title, sport, description, duration_minutes, distance_km, intensity, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [copyId, copiedWeek.lastInsertRowid, session.day_of_week, session.session_period, session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes]
+          [copyId, copiedWeek.rows[0].id, session.day_of_week, session.session_period, session.title, session.sport, session.description, session.duration_minutes, session.distance_km, session.intensity, session.notes]
         );
-      });
-    });
+      }
+    }
     return copyId;
   });
 
-  addAuditLog(request.user.id, 'program_duplicated', 'program', copy, 'success', { source_program_id: programId });
-  response.status(201).json({ message: 'Program duplicated.', program: serializeProgram(getProgramById(copy)) });
-});
+  await addAuditLog(request.user.id, 'program_duplicated', 'program', copy, 'success', { source_program_id: programId });
+  response.status(201).json({ message: 'Program duplicated.', program: serializeProgram(await getProgramById(copy)) });
+}));
 
-app.delete('/api/programs/:id', requireLogin, (request, response) => {
+app.delete('/api/programs/:id', requireLogin, asyncRoute(async (request, response) => {
   const programId = Number(request.params.id);
-  const program = getProgramById(programId);
+  const program = await getProgramById(programId);
   if (!program) return response.status(404).json({ message: 'Program not found.' });
   if (program.owner_user_id !== request.user.id) {
     return response.status(403).json({ message: 'You can only delete programs you own.' });
   }
 
-  const assignmentHistory = database.get('SELECT COUNT(*) AS count FROM program_assignments WHERE program_id = ?', [programId]);
+  const assignmentHistory = await database.get('SELECT COUNT(*) AS count FROM program_assignments WHERE program_id = ?', [programId]);
   if (assignmentHistory.count) {
     return response.status(409).json({ message: 'This program has assignment history and cannot be deleted.' });
   }
 
-  database.run('DELETE FROM programs WHERE id = ?', [programId]);
-  addAuditLog(request.user.id, 'program_deleted', 'program', programId, 'success');
+  await database.run('DELETE FROM programs WHERE id = ?', [programId]);
+  await addAuditLog(request.user.id, 'program_deleted', 'program', programId, 'success');
   response.json({ message: 'Program deleted.' });
-});
+}));
 
-app.get('/api/programs/:id', requireLogin, (request, response) => {
-  const program = getProgramById(request.params.id);
+app.get('/api/programs/:id', requireLogin, asyncRoute(async (request, response) => {
+  const program = await getProgramById(request.params.id);
   if (!program) {
     return response.status(404).json({ message: 'Program not found.' });
   }
 
   const allowedForCoach = request.user.role === 'coach' && program.owner_user_id === request.user.id;
-  const allowedForAthlete = request.user.role === 'athlete' && (program.owner_user_id === request.user.id || program.athlete_id === request.user.id || !!database.get('SELECT id FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active']));
+  const athleteAssignment = request.user.role === 'athlete'
+    ? await database.get('SELECT id FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active'])
+    : null;
+  const allowedForAthlete = request.user.role === 'athlete' && (program.owner_user_id === request.user.id || program.athlete_id === request.user.id || !!athleteAssignment);
 
   if (!allowedForCoach && !allowedForAthlete) {
     return response.status(403).json({ message: 'This program is not available to your account.' });
   }
 
-  const sessions = listProgramSessions(program.id);
+  const sessions = await listProgramSessions(program.id);
   response.json({ program: serializeProgram(program), sessions: sessions.map(sanitizeProgramSession) });
-});
+}));
 
-app.get('/api/programs/:id/sessions', requireLogin, (request, response) => {
-  const program = getProgramById(request.params.id);
+app.get('/api/programs/:id/sessions', requireLogin, asyncRoute(async (request, response) => {
+  const program = await getProgramById(request.params.id);
   if (!program) {
     return response.status(404).json({ message: 'Program not found.' });
   }
@@ -1113,7 +1033,7 @@ app.get('/api/programs/:id/sessions', requireLogin, (request, response) => {
   }
 
   const assignment = request.user.role === 'athlete'
-    ? database.get('SELECT * FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active'])
+    ? await database.get('SELECT * FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active'])
     : null;
 
   if (request.user.role === 'athlete' && !assignment && program.owner_user_id !== request.user.id && program.athlete_id !== request.user.id) {
@@ -1121,16 +1041,16 @@ app.get('/api/programs/:id/sessions', requireLogin, (request, response) => {
   }
 
   if (request.user.role === 'athlete' && assignment) {
-    const sessions = listAssignmentSessions(assignment.id).map(sanitizeProgramSession);
+    const sessions = (await listAssignmentSessions(assignment.id)).map(sanitizeProgramSession);
     return response.json({ assignment_id: assignment.id, sessions });
   }
 
-  const sessions = listProgramSessions(program.id).map(sanitizeProgramSession);
+  const sessions = (await listProgramSessions(program.id)).map(sanitizeProgramSession);
   response.json({ assignment_id: null, sessions });
-});
+}));
 
-app.get('/api/programs/:id/progress', requireLogin, (request, response) => {
-  const program = getProgramById(request.params.id);
+app.get('/api/programs/:id/progress', requireLogin, asyncRoute(async (request, response) => {
+  const program = await getProgramById(request.params.id);
   if (!program) {
     return response.status(404).json({ message: 'Program not found.' });
   }
@@ -1140,7 +1060,7 @@ app.get('/api/programs/:id/progress', requireLogin, (request, response) => {
   }
 
   const assignment = request.user.role === 'athlete'
-    ? database.get('SELECT * FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active'])
+    ? await database.get('SELECT * FROM program_assignments WHERE program_id = ? AND athlete_id = ? AND status = ?', [program.id, request.user.id, 'active'])
     : null;
 
   if (request.user.role !== 'coach' && !assignment && program.owner_user_id !== request.user.id && program.athlete_id !== request.user.id) {
@@ -1151,9 +1071,9 @@ app.get('/api/programs/:id/progress', requireLogin, (request, response) => {
   let completed = 0;
 
   if (request.user.role === 'coach') {
-    const aggregate = database.get(`
+    const aggregate = await database.get(`
         SELECT COUNT(ass.id) AS total,
-          COALESCE(SUM(CASE WHEN ass.completed = 1 AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
+          COALESCE(SUM(CASE WHEN ass.completed IS TRUE AND LOWER(ass.title) <> 'rest' AND LOWER(ass.sport) <> 'rest' THEN 1 ELSE 0 END), 0) AS completed
       FROM program_assignments pa
       JOIN assignment_sessions ass ON ass.assignment_id = pa.id
       WHERE pa.program_id = ? AND pa.coach_id = ? AND pa.status = 'active'
@@ -1162,22 +1082,22 @@ app.get('/api/programs/:id/progress', requireLogin, (request, response) => {
     total = aggregate.total;
     completed = aggregate.completed;
   } else if (assignment) {
-    const rows = listAssignmentSessions(assignment.id);
+    const rows = await listAssignmentSessions(assignment.id);
     const trainingRows = rows.filter((row) => row.title.toLowerCase() !== 'rest' && row.sport.toLowerCase() !== 'rest');
     total = trainingRows.length;
-    completed = trainingRows.filter((row) => Number(row.completed) === 1).length;
+    completed = trainingRows.filter((row) => row.completed === true).length;
   } else {
-    const rows = listProgramSessions(program.id).filter((row) => row.title.toLowerCase() !== 'rest' && row.sport.toLowerCase() !== 'rest');
+    const rows = (await listProgramSessions(program.id)).filter((row) => row.title.toLowerCase() !== 'rest' && row.sport.toLowerCase() !== 'rest');
     total = rows.length;
     completed = 0;
   }
 
   const completionRate = total ? Math.round((completed / total) * 100) : 0;
   response.json({ summary: { total, completed, completion_rate: completionRate } });
-});
+}));
 
-app.put('/api/assignment-sessions/:id/complete', requireLogin, (request, response) => {
-  const session = database.get('SELECT * FROM assignment_sessions WHERE id = ?', [request.params.id]);
+app.put('/api/assignment-sessions/:id/complete', requireLogin, asyncRoute(async (request, response) => {
+  const session = await database.get('SELECT * FROM assignment_sessions WHERE id = ?', [request.params.id]);
   if (!session) {
     return response.status(404).json({ message: 'Workout session not found.' });
   }
@@ -1185,7 +1105,7 @@ app.put('/api/assignment-sessions/:id/complete', requireLogin, (request, respons
     return response.status(400).json({ message: 'Rest sessions cannot be marked as completed workouts.' });
   }
 
-  const assignment = database.get("SELECT * FROM program_assignments WHERE id = ? AND athlete_id = ? AND status = 'active'", [session.assignment_id, request.user.id]);
+  const assignment = await database.get("SELECT * FROM program_assignments WHERE id = ? AND athlete_id = ? AND status = 'active'", [session.assignment_id, request.user.id]);
   if (!assignment) {
     return response.status(403).json({ message: 'You can only update your own assigned workout completion.' });
   }
@@ -1197,21 +1117,21 @@ app.put('/api/assignment-sessions/:id/complete', requireLogin, (request, respons
   }
   const completed = hasCompletionUpdate
     ? body.completed === true || body.completed === 1 || body.completed === 'true' || body.completed === '1'
-    : Number(session.completed) === 1;
+    : session.completed === true;
   const note = String(body.athlete_completion_notes || session.athlete_completion_notes || '').trim();
   if (note.length > 2000) {
     return response.status(400).json({ message: 'Workout notes must be 2000 characters or fewer.' });
   }
 
-  database.run(
+  await database.run(
     'UPDATE assignment_sessions SET completed = ?, completed_at = ?, athlete_completion_notes = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
-    [completed ? 1 : 0, completed ? new Date().toISOString() : null, note, session.id]
+    [completed, completed ? new Date().toISOString() : null, note, session.id]
   );
 
-  const saved = database.get('SELECT * FROM assignment_sessions WHERE id = ?', [session.id]);
-  addAuditLog(request.user.id, 'workout_completed', 'assignment_session', saved.id, 'success', { completed: completed ? 1 : 0 });
+  const saved = await database.get('SELECT * FROM assignment_sessions WHERE id = ?', [session.id]);
+  await addAuditLog(request.user.id, 'workout_completed', 'assignment_session', saved.id, 'success', { completed: completed ? 1 : 0 });
   response.json({ message: completed ? 'Workout marked complete.' : 'Workout marked incomplete.', session: sanitizeProgramSession(saved) });
-});
+}));
 
 app.get('/health', (request, response) => {
   response.status(200).json({ status: 'ok' });
@@ -1234,13 +1154,15 @@ app.get('*', (request, response) => {
 });
 
 app.use((error, request, response, next) => {
-  console.error('Unhandled server error:', error);
+  console.error('Unhandled server error.');
   response.status(500).json({ message: 'Something went wrong while processing your request.' });
 });
 
-function startServer(port = Number(process.env.PORT || 3000), host = '0.0.0.0') {
-  return new Promise((resolve) => {
+async function startServer(port = Number(process.env.PORT || 3000), host = '0.0.0.0') {
+  await database.initialize();
+  return new Promise((resolve, reject) => {
     const server = app.listen(port, host, () => resolve(server));
+    server.once('error', reject);
   });
 }
 
@@ -1250,9 +1172,7 @@ function stopServer(server) {
     server.close((error) => {
       if (error) reject(error);
       else {
-        sessionStore.close();
-        database.close();
-        resolve();
+        database.close().then(resolve, reject);
       }
     });
   });
@@ -1263,13 +1183,13 @@ if (require.main === module) {
   startServer(port).then((server) => {
     console.log(`TRIDAVSUR is running on http://localhost:${server.address().port}`);
     const shutdown = () => stopServer(server).then(() => process.exit(0)).catch((error) => {
-      console.error('Unable to close server resources:', error.message);
+      console.error('Unable to close server resources.');
       process.exit(1);
     });
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
   }).catch((error) => {
-    console.error('Unable to start server:', error);
+    console.error('Unable to start server. Check database connectivity and configuration.');
     process.exit(1);
   });
 }

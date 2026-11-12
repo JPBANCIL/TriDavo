@@ -5,7 +5,7 @@ TRIDAVSUR is a mobile-first training platform for coaches and athletes. Coaches 
 ## Features
 
 - Coach and athlete registration, login, logout, and role-specific workspaces
-- Persistent SQLite-backed sessions, rate-limited authentication, Helmet headers, same-origin JSON write checks, and server-side authorization
+- Persistent PostgreSQL-backed sessions, rate-limited authentication, Helmet headers, same-origin JSON write checks, and server-side authorization
 - Coach applications with accept, reject, status, and duplicate-pending protection
 - Private athlete programs and coach-owned editable, duplicable templates
 - Multi-week Monday-Sunday schedules with independent AM/PM sessions and per-session disciplines
@@ -13,14 +13,14 @@ TRIDAVSUR is a mobile-first training platform for coaches and athletes. Coaches 
 - Coach dashboard summaries, athlete roster progress, and authorized athlete details
 - Athlete dashboard, available coach directory, personal program library, and completion summaries
 - Full-width, locally generated PNG export for one selected week
-- SQLite audit history and validation tests
+- PostgreSQL audit history and validation tests
 - Responsive navigation and day-by-day phone schedules, with a seven-day schedule layout on wider screens
 
 ## Technology
 
 - Node.js 22.x and Express 4
-- SQLite through `better-sqlite3`
-- `express-session` with a persistent SQLite session store
+- PostgreSQL through `pg` connection pooling
+- `express-session` with PostgreSQL-backed session storage
 - `bcryptjs`, Helmet, and `express-rate-limit`
 - Vanilla HTML, CSS, and JavaScript
 - Locally installed `html2canvas`
@@ -29,8 +29,7 @@ TRIDAVSUR is a mobile-first training platform for coaches and athletes. Coaches 
 ## Requirements
 
 - Node.js 22.x and npm
-- Fedora Linux or another system able to build/install `better-sqlite3`
-- A persistent writable filesystem for the app database and session database
+- A PostgreSQL database
 
 ## Installation
 
@@ -39,21 +38,11 @@ npm install
 cp .env.example .env
 ```
 
-Set a unique secret in `.env` before deployment. Generate one with `openssl rand -base64 32`. In production, `SESSION_SECRET` is required and must be at least 32 characters. Keep `.env`, databases, backups, logs, and SQLite sidecars out of Git.
+Set `DATABASE_URL` for PostgreSQL and a unique `SESSION_SECRET` in `.env`. Generate the secret with `openssl rand -base64 32`; production requires at least 32 characters. For local PostgreSQL without a URL, configure the `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD` variables. Keep `.env` and credentials out of Git.
 
 ## Database setup and migration
 
-On first start, the app creates the TRIDAVSUR tables in `DATABASE_PATH`. It does not erase existing tables or automatically import another database.
-
-To import the inspected legacy TRIDAVO database into an empty TRIDAVSUR database:
-
-```bash
-node database/import-legacy-sqlite.js database/tridavo.db database/tridavsur.db
-```
-
-The importer opens the source read-only, checks the supported legacy schema, writes a backup of an existing destination before import, imports in one transaction, preserves bcrypt password hashes, coach relationships, programs, workout details, and completion flags, and refuses a non-empty target or unsupported records. Do not rerun it against the populated destination. The source database remains unchanged.
-
-The completed local import in this workspace preserved 4 users, 4 coach applications, 3 programs, 3 independent assignments, and 2 completed workout records. The destination backup is ignored by Git.
+On first start, the app creates the PostgreSQL tables defined in `database/schema.sql`. It does not import data automatically. To explicitly migrate the current eight-table SQLite database, follow [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md); the tool reads `database/tridavsur.db` read-only and refuses a populated PostgreSQL target.
 
 ## Run the app
 
@@ -67,9 +56,9 @@ The app runs at:
 http://localhost:3000
 ```
 
-The application database defaults to `database/tridavsur.db`; the session database defaults to `database/sessions.db`. `DATABASE_PATH` and `SESSION_DATABASE_PATH` may be absolute paths or paths relative to the project root. Keep both files on persistent storage. The server closes both SQLite connections on SIGINT/SIGTERM.
+The app uses `DATABASE_URL` when supplied. For local development without a URL, it uses PostgreSQL connection settings from `PG*` environment variables and defaults to `127.0.0.1:5432` and database `tridavsur`. The server closes the PostgreSQL pool on SIGINT/SIGTERM.
 
-For Render, mount a Persistent Disk at `/var/data` and set `DATABASE_PATH=/var/data/tridavsur.db`, `SESSION_DATABASE_PATH=/var/data/sessions.db`, `NODE_ENV=production`, and a strong `SESSION_SECRET`. See [DEPLOYMENT.md](DEPLOYMENT.md) for the service and backup checklist.
+For Render, set `NODE_ENV=production`, `DATABASE_URL`, and a strong `SESSION_SECRET`. See [DEPLOYMENT.md](DEPLOYMENT.md) and [MIGRATION_GUIDE.md](MIGRATION_GUIDE.md).
 
 ## Testing
 
@@ -80,17 +69,19 @@ npm run build
 npm audit --omit=dev
 ```
 
-The API tests use unique temporary SQLite files and never reset project databases. The current suite covers authentication, application decisions, bulk assignment, snapshot behavior, per-athlete progress isolation, program management, data import safety, and private-program access.
+The API tests use an in-memory PostgreSQL adapter and never connect to or reset project databases. The suite covers authentication, session persistence, application decisions, bulk assignment, snapshot behavior, per-athlete progress isolation, program management, import safety, and private-program access.
 
 ## Project structure
 
 - `server.js` – Express routes, auth, session storage, and static serving
-- `database/database.js` – SQLite connection wrapper
+- `database/database.js` – pooled PostgreSQL connection and transaction wrapper
 - `database/schema.sql` – schema and data integrity indexes
-- `database/import-legacy-sqlite.js` – guarded, backed-up legacy data importer
+- `database/session-store.js` – PostgreSQL session store
+- `database/migrate-sqlite-to-postgres.js` – explicit, guarded SQLite importer
 - `public/` – vanilla frontend, responsive styles, and app shell
 - `tests/` – API workflow and migration tests
-- `DEPLOYMENT.md` – persistent-storage and production deployment checklist
+- `DEPLOYMENT.md` – Render and production deployment checklist
+- `MIGRATION_GUIDE.md` – SQLite data migration and verification steps
 
 ## Permissions
 
@@ -122,7 +113,7 @@ Important account, application, program, assignment, and workout-completion acti
 ## Security and deployment limits
 
 - Cookie writes require JSON and reject cross-origin `Origin`/Fetch Metadata values; production must use HTTPS and a strong secret.
-- Deploy only to a host with a persistent, backed-up writable filesystem. Vercel's ephemeral function filesystem is not a supported SQLite deployment target. A managed database deployment would require a separately implemented and tested database adapter.
+- Use a managed PostgreSQL provider, enforce TLS, restrict database access, and maintain encrypted backups and restore drills.
 - Configure HTTPS, least-privilege filesystem access, automated encrypted database backups, monitoring, restore drills, and log retention before public launch.
 - Rate limiting is process-local; use shared rate-limit storage if running multiple server instances.
 - The app has not had an external penetration test or physical-device test. Browser viewport checks were simulated at the sizes listed in the delivery report.

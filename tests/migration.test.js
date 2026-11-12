@@ -3,73 +3,89 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const Database = require('better-sqlite3');
-const { migrate } = require('../database/import-legacy-sqlite');
+const { DatabaseSync } = require('node:sqlite');
+const { newDb, DataType } = require('pg-mem');
+const database = require('../database/database');
+const { migrate, TABLES, toPostgresValue } = require('../database/migrate-sqlite-to-postgres');
 
-function createLegacyFixture(directory) {
-  const sourcePath = path.join(directory, 'legacy.db');
-  const source = new Database(sourcePath);
+function createFixture(directory, { duplicateEmail = false } = {}) {
+  const sourcePath = path.join(directory, 'tridavsur.db');
+  const source = new DatabaseSync(sourcePath);
   source.exec(`
-    CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT, password_hash TEXT, role TEXT, created_at TEXT);
-    CREATE TABLE coach_requests (id INTEGER PRIMARY KEY, athlete_id INTEGER, coach_id INTEGER, message TEXT, status TEXT, created_at TEXT);
-    CREATE TABLE programs (id INTEGER PRIMARY KEY, name TEXT, sport TEXT, level TEXT, goal TEXT, start_date TEXT, end_date TEXT, training_days INTEGER, recovery_days INTEGER, athlete_id INTEGER, coach_id INTEGER, created_at TEXT);
-    CREATE TABLE workouts (id INTEGER PRIMARY KEY, program_id INTEGER, athlete_id INTEGER, sport TEXT, workout_type TEXT, duration_minutes INTEGER, distance_km REAL, intensity TEXT, description TEXT, day_of_week TEXT, completed INTEGER, created_at TEXT, scheduled_date TEXT, notes TEXT, assignment_id INTEGER, template_workout_id INTEGER);
-    CREATE TABLE program_assignments (id INTEGER PRIMARY KEY);
-    CREATE TABLE program_templates (id INTEGER PRIMARY KEY);
-    CREATE TABLE program_template_workouts (id INTEGER PRIMARY KEY);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, full_name TEXT NOT NULL, email TEXT NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT, updated_at TEXT);
+    CREATE TABLE coach_applications (id INTEGER PRIMARY KEY, coach_id INTEGER, athlete_id INTEGER, message TEXT, status TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE programs (id INTEGER PRIMARY KEY, owner_user_id INTEGER, coach_id INTEGER, athlete_id INTEGER, name TEXT, sport TEXT, goal TEXT, description TEXT, duration_weeks INTEGER, start_date TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE program_weeks (id INTEGER PRIMARY KEY, program_id INTEGER, week_number INTEGER, created_at TEXT);
+    CREATE TABLE program_sessions (id INTEGER PRIMARY KEY, program_id INTEGER, week_id INTEGER, day_of_week TEXT, session_period TEXT, title TEXT, sport TEXT, description TEXT, duration_minutes INTEGER, distance_km REAL, intensity TEXT, notes TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE program_assignments (id INTEGER PRIMARY KEY, program_id INTEGER, coach_id INTEGER, athlete_id INTEGER, status TEXT, assigned_at TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE assignment_sessions (id INTEGER PRIMARY KEY, assignment_id INTEGER, source_session_id INTEGER, week_number INTEGER, day_of_week TEXT, session_period TEXT, title TEXT, sport TEXT, description TEXT, duration_minutes INTEGER, distance_km REAL, intensity TEXT, notes TEXT, completed INTEGER, completed_at TEXT, athlete_completion_notes TEXT, created_at TEXT, updated_at TEXT);
+    CREATE TABLE audit_logs (id INTEGER PRIMARY KEY, actor_user_id INTEGER, action TEXT, resource_type TEXT, resource_id INTEGER, outcome TEXT, metadata TEXT, created_at TEXT);
   `);
-  source.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)').run(1, 'Test Athlete', 'athlete@example.test', '$2a$10$synthetic-test-hash', 'athlete', '2026-01-01');
-  source.prepare('INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)').run(2, 'Test Coach', 'coach@example.test', '$2a$10$synthetic-test-hash', 'coach', '2026-01-01');
-  source.prepare('INSERT INTO coach_requests VALUES (?, ?, ?, ?, ?, ?)').run(1, 1, 2, '', 'accepted', '2026-01-02');
-  source.prepare('INSERT INTO programs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(5, 'Synthetic Plan', 'Triathlon', 'Beginner', 'Build base', '2026-01-05', '2026-01-18', 5, 2, 1, 2, '2026-01-02');
-  source.prepare('INSERT INTO workouts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(9, 5, 1, 'Running', 'Easy run', 30, 0, 'Easy', '', 'Monday', 1, '2026-01-06', '2026-01-05', '', null, null);
+  const timestamp = '2026-01-01 10:00:00';
+  const insert = (table, sql, values) => source.prepare(sql).run(...values);
+  insert('users', 'INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)', [1, 'Test Coach', 'coach@example.test', '$2a$10$preserve-this-hash', 'coach', timestamp, timestamp]);
+  insert('users', 'INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, ?)', [2, 'Test Athlete', duplicateEmail ? 'coach@example.test' : 'athlete@example.test', '$2a$10$athlete-hash', 'athlete', timestamp, timestamp]);
+  insert('coach_applications', 'INSERT INTO coach_applications VALUES (?, ?, ?, ?, ?, ?, ?)', [4, 1, 2, 'Please coach me', 'accepted', timestamp, timestamp]);
+  insert('programs', 'INSERT INTO programs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [5, 1, 1, null, 'Synthetic Plan', 'Triathlon', 'Build base', '', 1, '2026-01-05', timestamp, timestamp]);
+  insert('program_weeks', 'INSERT INTO program_weeks VALUES (?, ?, ?, ?)', [6, 5, 1, timestamp]);
+  insert('program_sessions', 'INSERT INTO program_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [7, 5, 6, 'Monday', 'AM', 'Easy run', 'Running', '', 30, 0, 'Easy', '', timestamp, timestamp]);
+  insert('program_assignments', 'INSERT INTO program_assignments VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [8, 5, 1, 2, 'active', timestamp, timestamp, timestamp]);
+  insert('assignment_sessions', 'INSERT INTO assignment_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)', [9, 8, 7, 1, 'Monday', 'AM', 'Easy run', 'Running', '', 30, 0, 'Easy', '', 1, timestamp, 'Done; preserve note', timestamp, timestamp]);
+  insert('audit_logs', 'INSERT INTO audit_logs VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [10, 2, 'workout_completed', 'assignment_session', 9, 'success', '{"note":"preserved"}', timestamp]);
   source.close();
   return sourcePath;
 }
 
-test('imports legacy records with backup and preserves workout completion', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tridavsur-import-test-'));
+function configurePostgres() {
+  const memory = newDb();
+  memory.public.registerFunction({ name: 'pg_get_serial_sequence', args: [DataType.text, DataType.text], returns: DataType.text, implementation: () => 'test_sequence' });
+  memory.public.registerFunction({ name: 'setval', args: [DataType.text, DataType.integer, DataType.bool], returns: DataType.integer, implementation: (_sequence, value) => value });
+  const { Pool } = memory.adapters.createPg();
+  database.replacePool(new Pool());
+}
+
+test('imports all eight tables, preserves IDs and private records, verifies counts, and refuses duplicate import', async () => {
+  configurePostgres();
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tridavsur-postgres-import-'));
   try {
-    const sourcePath = createLegacyFixture(directory);
-    const destinationPath = path.join(directory, 'target.db');
-    const backupPath = path.join(directory, 'target-backup.db');
-    new Database(destinationPath).close();
+    const sourcePath = createFixture(directory);
+    const result = await migrate({ sourcePath });
+    assert.deepEqual(Object.keys(result.counts), TABLES);
+    assert.deepEqual(Object.values(result.counts), [2, 1, 1, 1, 1, 1, 1, 1]);
+    assert.equal(toPostgresValue('assignment_sessions', 'completed', 1), true);
 
-    const result = await migrate({ sourcePath, destinationPath, backupPath });
-    assert.equal(result.users, 2);
-    assert.equal(result.programs, 1);
-    assert.equal(result.assignments, 1);
-    assert.equal(result.sessions, 1);
-    assert.equal(result.completedWorkouts, 1);
-    assert.ok(fs.existsSync(backupPath));
+    const user = await database.get('SELECT id, password_hash FROM users WHERE id = ?', [1]);
+    const workout = await database.get('SELECT id, completed, athlete_completion_notes FROM assignment_sessions WHERE id = ?', [9]);
+    const audit = await database.get('SELECT id, metadata FROM audit_logs WHERE id = ?', [10]);
+    assert.equal(user.password_hash, '$2a$10$preserve-this-hash');
+    assert.equal(workout.completed, true);
+    assert.equal(workout.athlete_completion_notes, 'Done; preserve note');
+    assert.equal(audit.metadata, '{"note":"preserved"}');
 
-    const destination = new Database(destinationPath, { readonly: true });
-    try {
-      assert.equal(destination.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2);
-      assert.equal(destination.prepare('SELECT completed FROM assignment_sessions').get().completed, 1);
-      assert.equal(destination.prepare('SELECT session_period FROM program_sessions').get().session_period, 'AM');
-    } finally {
-      destination.close();
-    }
-
-    await assert.rejects(() => migrate({ sourcePath, destinationPath }), /not empty/);
+    const source = new DatabaseSync(sourcePath, { readOnly: true });
+    assert.equal(source.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2);
+    source.close();
+    await assert.rejects(() => migrate({ sourcePath }), /not empty/);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+    await database.close();
   }
 });
 
-test('refuses legacy records it cannot safely map', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tridavsur-import-unsupported-'));
-  try {
-    const sourcePath = createLegacyFixture(directory);
-    const source = new Database(sourcePath);
-    source.prepare('INSERT INTO program_assignments VALUES (1)').run();
-    source.close();
-    const destinationPath = path.join(directory, 'target.db');
-
-    await assert.rejects(() => migrate({ sourcePath, destinationPath }), /cannot safely map/);
-    assert.equal(fs.existsSync(destinationPath), false);
-  } finally {
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
+test('migration transactions issue rollback on the same client after an insert failure', async () => {
+  const statements = [];
+  database.replacePool({
+    connect: async () => ({
+      query: async (sql) => {
+        statements.push(sql);
+        if (sql === 'FAIL MIGRATION') throw new Error('simulated migration failure');
+        return { rows: [] };
+      },
+      release() {},
+    }),
+    end: async () => {},
+  });
+  await assert.rejects(() => database.transaction(async () => database.run('FAIL MIGRATION')), /simulated migration failure/);
+  assert.deepEqual(statements, ['BEGIN', 'FAIL MIGRATION', 'ROLLBACK']);
+  await database.close();
 });

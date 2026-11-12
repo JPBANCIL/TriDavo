@@ -1,24 +1,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const os = require('node:os');
-const path = require('node:path');
-const fs = require('node:fs');
-const Database = require('better-sqlite3');
+const { newDb } = require('pg-mem');
 const appDatabase = require('../database/database');
 
 process.env.NODE_ENV = 'test';
 process.env.SESSION_SECRET = 'test-secret';
-
-const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tridavsur-test-'));
-const testAppDatabasePath = path.join(testDataDir, 'application', 'custom-app.db');
-const testSessionDatabasePath = path.join(testDataDir, 'nested', 'sessions', 'custom-sessions.db');
-fs.mkdirSync(path.dirname(testAppDatabasePath), { recursive: true });
-const seededDatabase = new Database(testAppDatabasePath);
-seededDatabase.exec('CREATE TABLE path_preservation_marker (value TEXT NOT NULL)');
-seededDatabase.prepare('INSERT INTO path_preservation_marker (value) VALUES (?)').run('preserve-me');
-seededDatabase.close();
-process.env.DATABASE_PATH = testAppDatabasePath;
-process.env.SESSION_DATABASE_PATH = testSessionDatabasePath;
+const memoryDatabase = newDb();
+const { Pool: PostgresPool } = memoryDatabase.adapters.createPg();
+appDatabase.replacePool(new PostgresPool());
 
 const { app, startServer, stopServer } = require('../server');
 
@@ -50,26 +39,15 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  await stopServer(server);
-  fs.rmSync(testDataDir, { recursive: true, force: true });
+  if (server && server.listening) await stopServer(server);
+  else await appDatabase.close();
 });
 
-test('uses configured SQLite paths, creates missing directories, and preserves existing records', { concurrency: false }, async () => {
-  const localAppDefault = path.join(__dirname, '..', 'database', 'tridavsur.db');
-  const localSessionDefault = path.join(__dirname, '..', 'database', 'sessions.db');
-  assert.equal(appDatabase.resolveConfiguredPath(undefined, localAppDefault), localAppDefault);
-  assert.equal(appDatabase.resolveConfiguredPath(undefined, localSessionDefault), localSessionDefault);
-  assert.equal(appDatabase.resolveConfiguredPath('custom-storage/app.db', localAppDefault), path.join(__dirname, '..', 'custom-storage', 'app.db'));
-  assert.equal(appDatabase.get('SELECT value FROM path_preservation_marker').value, 'preserve-me');
-  assert.equal(appDatabase.getDb().pragma('foreign_keys', { simple: true }), 1);
-  assert.equal(appDatabase.getDb().pragma('journal_mode', { simple: true }), 'wal');
-  assert.equal(fs.existsSync(`${testAppDatabasePath}-wal`), true);
-  assert.equal(fs.existsSync(`${testAppDatabasePath}-shm`), true);
-  assert.equal(fs.existsSync(testSessionDatabasePath), true);
-  assert.equal(fs.existsSync(path.dirname(testSessionDatabasePath)), true);
-  assert.equal(fs.existsSync(`${testSessionDatabasePath}-wal`), true);
-  assert.equal(fs.existsSync(`${testSessionDatabasePath}-shm`), true);
-  assert.equal(appDatabase.resolveConfiguredPath(undefined, path.join(__dirname, '..', 'database', 'tridavsur.db')), path.join(__dirname, '..', 'database', 'tridavsur.db'));
+test('initializes PostgreSQL tables and serves health without exposing local database files', { concurrency: false }, async () => {
+  const users = await appDatabase.get("SELECT column_name FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'password_hash'");
+  const completion = await appDatabase.get("SELECT data_type FROM information_schema.columns WHERE table_name = 'assignment_sessions' AND column_name = 'completed'");
+  assert.ok(users);
+  assert.match(completion.data_type, /^(bool|boolean)$/);
   const health = await request('/health');
   assert.equal(health.response.status, 200);
   assert.deepEqual(health.data, { status: 'ok' });
@@ -112,9 +90,8 @@ test('login rejects bad credentials and allows authenticated coach access', { co
   });
   assert.equal(me.response.status, 200);
   assert.equal(me.data.user.email, 'coach@example.com');
-  const storedSessions = new Database(testSessionDatabasePath, { readonly: true });
-  assert.ok(storedSessions.prepare('SELECT COUNT(*) AS count FROM sessions').get().count > 0);
-  storedSessions.close();
+  const storedSessions = await appDatabase.get('SELECT COUNT(*) AS count FROM sessions');
+  assert.ok(Number(storedSessions.count) > 0);
 
   const duplicate = await request('/api/auth/register', {
     method: 'POST',
@@ -448,4 +425,22 @@ test('coach bulk assigns independent program copies and athlete marks workout co
     body: JSON.stringify({ completed: true }),
   });
   assert.equal(mutateOtherAthleteSession.response.status, 403);
+});
+
+test('PostgreSQL session survives an application listener and pool restart', { concurrency: false }, async () => {
+  const login = await request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'coach@example.com', password: 'Password123' }),
+  });
+  assert.equal(login.response.status, 200);
+  const cookie = cookieValue(login.response.headers.get('set-cookie'));
+
+  await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  appDatabase.replacePool(new PostgresPool(), true);
+  server = await startServer(0);
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const me = await request('/api/auth/me', { headers: { Cookie: cookie } });
+  assert.equal(me.response.status, 200);
+  assert.equal(me.data.user.email, 'coach@example.com');
 });

@@ -1,63 +1,116 @@
 const fs = require('fs');
 const path = require('path');
-const Database = require('better-sqlite3');
+const { AsyncLocalStorage } = require('async_hooks');
+const { Pool, types } = require('pg');
 
-let db = null;
-let initialized = false;
+types.setTypeParser(20, (value) => Number(value));
 
-function resolveConfiguredPath(configured, defaultPath) {
-  if (!configured) return defaultPath;
-  return path.isAbsolute(configured) ? path.normalize(configured) : path.resolve(__dirname, '..', configured);
+function connectionOptions() {
+  if (process.env.NODE_ENV === 'production' && !process.env.DATABASE_URL) {
+    throw new Error('DATABASE_URL must be configured in production.');
+  }
+
+  const options = process.env.DATABASE_URL
+    ? { connectionString: process.env.DATABASE_URL }
+    : {
+      host: process.env.PGHOST || '127.0.0.1',
+      port: Number(process.env.PGPORT || 5432),
+      user: process.env.PGUSER || process.env.USER,
+      password: process.env.PGPASSWORD,
+      database: process.env.PGDATABASE || 'tridavsur',
+    };
+
+  if (process.env.PGSSLMODE === 'disable') {
+    options.ssl = false;
+  } else if (process.env.PGSSLMODE === 'verify-full') {
+    options.ssl = { rejectUnauthorized: true };
+  } else if (process.env.NODE_ENV === 'production' || process.env.PGSSLMODE === 'require') {
+    options.ssl = { rejectUnauthorized: false };
+  }
+
+  return { ...options, max: Number(process.env.PGPOOL_MAX || 10) };
 }
 
-function resolveDbPath() {
-  return resolveConfiguredPath(process.env.DATABASE_PATH, path.join(__dirname, 'tridavsur.db'));
+function postgresPlaceholders(sql) {
+  let index = 0;
+  let quote = null;
+  let result = '';
+  for (let position = 0; position < sql.length; position += 1) {
+    const character = sql[position];
+    if (quote) {
+      result += character;
+      if (character === quote && sql[position + 1] === quote) {
+        result += sql[++position];
+      } else if (character === quote) {
+        quote = null;
+      }
+    } else if (character === "'" || character === '"') {
+      quote = character;
+      result += character;
+    } else if (character === '?') {
+      result += `$${++index}`;
+    } else {
+      result += character;
+    }
+  }
+  return result;
 }
+
+let pool = new Pool(connectionOptions());
+let initialized = null;
+const transactionStorage = new AsyncLocalStorage();
 
 const database = {
-  initialize() {
-    if (initialized && db) return db;
-
-    const dbPath = resolveDbPath();
-    const dir = path.dirname(dbPath);
-    fs.mkdirSync(dir, { recursive: true });
-
-    db = new Database(dbPath);
-    fs.chmodSync(dbPath, 0o600);
-    db.pragma('journal_mode = WAL');
-    db.pragma('busy_timeout = 5000');
-    db.pragma('foreign_keys = ON');
-
-    const schema = fs.readFileSync(path.join(__dirname, 'schema.sql'), 'utf8');
-    db.exec(schema);
-    initialized = true;
-    return db;
+  async initialize() {
+    if (!initialized) {
+      initialized = fs.promises.readFile(path.join(__dirname, 'schema.sql'), 'utf8')
+        .then((schema) => pool.query(schema))
+        .catch((error) => {
+          initialized = null;
+          throw error;
+        });
+    }
+    await initialized;
+    return pool;
   },
-  getDb() {
-    if (!db) this.initialize();
-    return db;
+  getPool() {
+    return pool;
   },
-  run(sql, params = []) {
-    return this.getDb().prepare(sql).run(...params);
+  async run(sql, params = [], client = transactionStorage.getStore() || pool) {
+    return client.query(postgresPlaceholders(sql), params);
   },
-  get(sql, params = []) {
-    return this.getDb().prepare(sql).get(...params);
+  async get(sql, params = [], client = pool) {
+    const result = await this.run(sql, params, client);
+    return result.rows[0] || null;
   },
-  all(sql, params = []) {
-    return this.getDb().prepare(sql).all(...params);
+  async all(sql, params = [], client = pool) {
+    const result = await this.run(sql, params, client);
+    return result.rows;
   },
-  transaction(fn) {
-    return this.getDb().transaction(fn)();
-  },
-  close() {
-    if (db) {
-      db.close();
-      db = null;
-      initialized = false;
+  async transaction(callback) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const result = await transactionStorage.run(client, callback);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      client.release();
     }
   },
-  resolveConfiguredPath,
-  resolveDbPath,
+  async close() {
+    await pool.end();
+    initialized = null;
+  },
+  replacePool(nextPool, schemaInitialized = false) {
+    pool = nextPool;
+    initialized = schemaInitialized ? Promise.resolve() : null;
+  },
+  connectionOptions,
+  postgresPlaceholders,
 };
 
 module.exports = database;
