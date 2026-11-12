@@ -79,11 +79,11 @@ const database = {
   async run(sql, params = [], client = transactionStorage.getStore() || pool) {
     return client.query(postgresPlaceholders(sql), params);
   },
-  async get(sql, params = [], client = pool) {
+  async get(sql, params = [], client = transactionStorage.getStore() || pool) {
     const result = await this.run(sql, params, client);
     return result.rows[0] || null;
   },
-  async all(sql, params = [], client = pool) {
+  async all(sql, params = [], client = transactionStorage.getStore() || pool) {
     const result = await this.run(sql, params, client);
     return result.rows;
   },

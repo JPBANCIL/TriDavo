@@ -36,16 +36,34 @@ function createFixture(directory, { duplicateEmail = false } = {}) {
   return sourcePath;
 }
 
-function configurePostgres() {
+function configurePostgres(queryLog = []) {
   const memory = newDb();
   memory.public.registerFunction({ name: 'pg_get_serial_sequence', args: [DataType.text, DataType.text], returns: DataType.text, implementation: () => 'test_sequence' });
   memory.public.registerFunction({ name: 'setval', args: [DataType.text, DataType.integer, DataType.bool], returns: DataType.integer, implementation: (_sequence, value) => value });
   const { Pool } = memory.adapters.createPg();
-  database.replacePool(new Pool());
+  const pool = new Pool();
+  database.replacePool({
+    query: (...args) => {
+      queryLog.push({ client: 'pool', sql: args[0] });
+      return pool.query(...args);
+    },
+    connect: async () => {
+      const client = await pool.connect();
+      return {
+        query: (...args) => {
+          queryLog.push({ client: 'transaction', sql: args[0] });
+          return client.query(...args);
+        },
+        release: () => client.release(),
+      };
+    },
+    end: () => pool.end(),
+  });
 }
 
 test('imports all eight tables, preserves IDs and private records, verifies counts, and refuses duplicate import', async () => {
-  configurePostgres();
+  const queryLog = [];
+  configurePostgres(queryLog);
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'tridavsur-postgres-import-'));
   try {
     const sourcePath = createFixture(directory);
@@ -53,6 +71,9 @@ test('imports all eight tables, preserves IDs and private records, verifies coun
     assert.deepEqual(Object.keys(result.counts), TABLES);
     assert.deepEqual(Object.values(result.counts), [2, 1, 1, 1, 1, 1, 1, 1]);
     assert.equal(toPostgresValue('assignment_sessions', 'completed', 1), true);
+    const tableCountQueries = queryLog.filter(({ sql }) => /SELECT COUNT\(\*\) AS count FROM/i.test(sql));
+    assert.equal(tableCountQueries.length, TABLES.length * 2);
+    assert.ok(tableCountQueries.every(({ client }) => client === 'transaction'));
 
     const user = await database.get('SELECT id, password_hash FROM users WHERE id = ?', [1]);
     const workout = await database.get('SELECT id, completed, athlete_completion_notes FROM assignment_sessions WHERE id = ?', [9]);
@@ -70,6 +91,37 @@ test('imports all eight tables, preserves IDs and private records, verifies coun
     fs.rmSync(directory, { recursive: true, force: true });
     await database.close();
   }
+});
+
+test('get and all use the active transaction client by default', async () => {
+  const requests = [];
+  database.replacePool({
+    query: async (sql) => {
+      requests.push(`pool:${sql}`);
+      return { rows: [{ source: 'pool' }] };
+    },
+    connect: async () => ({
+      query: async (sql) => {
+        requests.push(`transaction:${sql}`);
+        return { rows: [{ source: 'transaction' }] };
+      },
+      release() {},
+    }),
+    end: async () => {},
+  });
+
+  await database.transaction(async () => {
+    assert.equal((await database.get('SELECT one row')).source, 'transaction');
+    assert.equal((await database.all('SELECT multiple rows'))[0].source, 'transaction');
+  });
+
+  assert.deepEqual(requests, [
+    'transaction:BEGIN',
+    'transaction:SELECT one row',
+    'transaction:SELECT multiple rows',
+    'transaction:COMMIT',
+  ]);
+  await database.close();
 });
 
 test('migration transactions issue rollback on the same client after an insert failure', async () => {
