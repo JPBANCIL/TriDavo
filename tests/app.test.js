@@ -6,6 +6,7 @@ const bcrypt = require('bcryptjs');
 
 process.env.NODE_ENV = 'test';
 process.env.SESSION_SECRET = 'test-secret';
+delete process.env.ADMIN_PASSWORD;
 const memoryDatabase = newDb();
 const { Pool: PostgresPool } = memoryDatabase.adapters.createPg();
 appDatabase.replacePool(new PostgresPool());
@@ -121,16 +122,18 @@ test('athlete can apply to coach and coach can accept', { concurrency: false }, 
     body: JSON.stringify({ email: 'athlete@example.com', password: 'Password123' }),
   });
   const athleteCookie = cookieValue(login.response.headers.get('set-cookie'));
+  const coachRecord = await appDatabase.get("SELECT id FROM users WHERE role = 'coach' AND email = 'coach@example.com'");
+  assert.ok(coachRecord, 'Coach fixture must exist before application test');
   const apply = await request('/api/coach-applications', {
     method: 'POST',
     headers: { Cookie: athleteCookie },
-    body: JSON.stringify({ coach_id: 1, message: 'I want to work with you.' }),
+    body: JSON.stringify({ coach_id: coachRecord.id, message: 'I want to work with you.' }),
   });
   assert.equal(apply.response.status, 201, apply.data.message);
   const duplicatePending = await request('/api/coach-applications', {
     method: 'POST',
     headers: { Cookie: athleteCookie },
-    body: JSON.stringify({ coach_id: 1, message: 'A duplicate request.' }),
+    body: JSON.stringify({ coach_id: coachRecord.id, message: 'A duplicate request.' }),
   });
   assert.equal(duplicatePending.response.status, 409);
 
@@ -436,14 +439,20 @@ test('administrator authentication, authorization, management, and audit workflo
   process.env.ADMIN_PASSWORD = 'AdminPass123';
   await ensureInitialAdministrator();
 
-  await request('/api/auth/register', {
+  const coachFixture = await request('/api/auth/register', {
     method: 'POST',
     body: JSON.stringify({ full_name: 'Coach Test', email: 'coach@example.com', password: 'Password123', role: 'coach' }),
   });
-  await request('/api/auth/register', {
+  if (coachFixture.response.status !== 201 && coachFixture.response.status !== 409) {
+    assert.fail(coachFixture.data.message || 'Could not initialize coach fixture');
+  }
+  const athleteFixture = await request('/api/auth/register', {
     method: 'POST',
     body: JSON.stringify({ full_name: 'Athlete Test', email: 'athlete@example.com', password: 'Password123', role: 'athlete' }),
   });
+  if (athleteFixture.response.status !== 201 && athleteFixture.response.status !== 409) {
+    assert.fail(athleteFixture.data.message || 'Could not initialize athlete fixture');
+  }
 
   const publicAdminRegistration = await request('/api/auth/register', {
     method: 'POST',
