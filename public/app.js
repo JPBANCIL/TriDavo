@@ -14,6 +14,14 @@ const state = {
   currentSessions: [],
   assignmentId: null,
   selectedWeek: 1,
+  adminDashboard: null,
+  adminUsers: [],
+  adminSports: [],
+  adminApplications: [],
+  adminAudit: [],
+  adminFilters: { search: '', role: '', status: '', sort: 'created_desc' },
+  adminSportEdit: null,
+  sports: [],
   editor: null,
   editorDirty: false,
   loading: false,
@@ -62,6 +70,7 @@ function showLoading(label = 'Loading') {
 
 function renderAuth(mode = 'login', errorMessage = '') {
   const registering = mode === 'register';
+  const administrator = mode === 'admin-login';
   appRoot.innerHTML = `
     <main class="auth-layout">
       <section class="auth-aside">
@@ -73,8 +82,8 @@ function renderAuth(mode = 'login', errorMessage = '') {
       </section>
       <section class="auth-main">
         <form class="auth-form" id="auth-form">
-          <p class="eyebrow">${registering ? 'Get started' : 'Welcome back'}</p>
-          <h2>${registering ? 'Create your account' : 'Log in'}</h2>
+          <p class="eyebrow">${registering ? 'Get started' : administrator ? 'Administrator access' : 'Welcome back'}</p>
+          <h2>${registering ? 'Create your account' : administrator ? 'Admin log in' : 'Log in'}</h2>
           ${errorMessage ? `<p class="form-error" role="alert">${escapeHtml(errorMessage)}</p>` : ''}
           ${registering ? `<label class="field"><span>Full name</span><input name="full_name" autocomplete="name" minlength="2" maxlength="100" required></label>` : ''}
           <label class="field"><span>Email address</span><input name="email" type="email" autocomplete="email" maxlength="254" required></label>
@@ -86,7 +95,8 @@ function renderAuth(mode = 'login', errorMessage = '') {
               <label><input type="radio" name="role" value="coach"><span>Coach</span></label>
             </fieldset>` : ''}
           <button class="button button-primary button-wide" type="submit">${registering ? 'Create account' : 'Log in'}</button>
-          <p class="auth-switch">${registering ? 'Already have an account?' : 'New to TRIDAVSUR?'} <button class="text-button" type="button" data-action="auth-toggle">${registering ? 'Log in' : 'Create an account'}</button></p>
+          <p class="auth-switch">${registering ? 'Already have an account?' : administrator ? 'Not an administrator?' : 'New to TRIDAVSUR?'} <button class="text-button" type="button" data-action="${administrator ? 'auth-user-login' : 'auth-toggle'}">${registering ? 'Log in' : administrator ? 'User login' : 'Create an account'}</button></p>
+          ${!registering && !administrator ? '<p class="auth-switch"><button class="text-button" type="button" data-action="auth-admin-login">Administrator login</button></p>' : ''}
         </form>
       </section>
     </main>`;
@@ -117,6 +127,10 @@ function renderAuth(mode = 'login', errorMessage = '') {
 }
 
 function navItems() {
+  if (state.user.role === 'admin') return [
+    ['dashboard', 'Dashboard'], ['users', 'User Management'], ['sports', 'Sports'],
+    ['applications', 'Coach Applications'], ['audit', 'Audit Logs'], ['profile', 'Account Settings']
+  ];
   return state.user.role === 'coach'
     ? [['dashboard', 'Overview'], ['athletes', 'Athletes'], ['requests', 'Requests'], ['programs', 'Programs']]
     : [['dashboard', 'Overview'], ['programs', 'My programs'], ['coaches', 'Coaches']];
@@ -128,7 +142,7 @@ function shell(content) {
     <div class="app-shell">
       <aside class="sidebar">
         <a class="wordmark" href="#dashboard" data-view="dashboard">TRI<span>DAVSUR</span></a>
-        <div class="side-label">${state.user.role === 'coach' ? 'COACH WORKSPACE' : 'ATHLETE WORKSPACE'}</div>
+        <div class="side-label">${state.user.role === 'admin' ? 'ADMINISTRATION' : state.user.role === 'coach' ? 'COACH WORKSPACE' : 'ATHLETE WORKSPACE'}</div>
         <nav class="side-nav" aria-label="Main navigation">${items.map(([id, label]) => `
           <button class="nav-link${state.view === id || (state.view === 'program' && id === 'programs') ? ' active' : ''}" data-view="${id}"><span class="nav-dot"></span>${label}</button>`).join('')}</nav>
         <div class="sidebar-bottom">
@@ -145,10 +159,38 @@ function shell(content) {
     </div>`;
 }
 
-async function loadWorkspace() {
-  showLoading('Loading your training workspace');
+async function renderAdminWorkspace() {
+  const view = state.view;
   try {
-    const programResult = await api('/api/programs');
+    if (view === 'dashboard') {
+      state.adminDashboard = await api('/api/admin/dashboard');
+    } else if (view === 'users') {
+      const filters = state.adminFilters;
+      const query = new URLSearchParams({ search: filters.search, role: filters.role, status: filters.status, sort: filters.sort, limit: '100' });
+      const result = await api(`/api/admin/users?${query}`);
+      state.adminUsers = result.users || [];
+    } else if (view === 'sports') {
+      state.adminSports = (await api('/api/admin/sports')).sports || [];
+    } else if (view === 'applications') {
+      state.adminApplications = (await api('/api/admin/applications')).applications || [];
+    } else if (view === 'audit') {
+      state.adminAudit = (await api('/api/admin/audit?limit=100')).logs || [];
+    }
+    await renderView();
+  } catch (error) {
+    renderAuth('admin-login', error.message);
+  }
+}
+
+async function loadWorkspace() {
+  showLoading(state.user.role === 'admin' ? 'Loading administrator workspace' : 'Loading your training workspace');
+  try {
+    if (state.user.role === 'admin') {
+      await renderAdminWorkspace();
+      return;
+    }
+    const [programResult, sportsResult] = await Promise.all([api('/api/programs'), api('/api/sports')]);
+    state.sports = sportsResult.sports || [];
     state.programs = programResult.programs || [];
     if (state.user.role === 'coach') {
       const [athletesResult, applicationsResult] = await Promise.all([
@@ -173,6 +215,67 @@ async function loadWorkspace() {
   }
 }
 
+function adminDashboardView() {
+  const stats = state.adminDashboard?.stats || {};
+  const recent = state.adminDashboard?.recent_activity || [];
+  return `${heading('Administrator dashboard', 'A live overview of accounts, sports, applications, and platform activity.', '')}
+    <section class="stats-grid">
+      ${stat('Total users', stats.total_users || 0)}${stat('Total coaches', stats.total_coaches || 0)}${stat('Total athletes', stats.total_athletes || 0)}${stat('Total sports', stats.total_sports || 0)}${stat('Pending applications', stats.pending_applications || 0)}${stat('Training programs', stats.total_programs || 0)}
+    </section>
+    <section class="content-section"><div class="section-heading"><div><p class="eyebrow">ACTIVITY</p><h2>Recent activity</h2></div></div>
+      ${recent.length ? `<div class="request-list">${recent.map((item) => `<article class="request-row"><div><strong>${escapeHtml(String(item.action).replaceAll('_', ' '))}</strong><small>${escapeHtml(item.administrator_name || 'System')} · ${escapeHtml(item.resource_type || 'system')} · ${escapeHtml(item.created_at || '')}</small></div><span class="status-pill ${item.outcome === 'success' ? 'is-accepted' : ''}">${escapeHtml(item.outcome || 'recorded')}</span></article>`).join('')}</div>` : emptyState('No recent activity', 'Administrator actions will appear here.')}
+    </section>`;
+}
+
+function adminUsersView() {
+  const filters = state.adminFilters;
+  return `${heading('User Management', 'Search, filter, review, suspend, reactivate, or delete coach and athlete accounts.', '')}
+    <section class="content-section"><form class="admin-filter-form" id="admin-users-filter"><label class="field"><span>Search</span><input name="search" value="${escapeHtml(filters.search)}" placeholder="Name or email"></label><label class="field"><span>Role</span><select name="role"><option value=""${!filters.role ? ' selected' : ''}>All roles</option><option value="coach"${filters.role === 'coach' ? ' selected' : ''}>Coach</option><option value="athlete"${filters.role === 'athlete' ? ' selected' : ''}>Athlete</option></select></label><label class="field"><span>Status</span><select name="status"><option value=""${!filters.status ? ' selected' : ''}>All statuses</option><option value="ACTIVE"${filters.status === 'ACTIVE' ? ' selected' : ''}>Active</option><option value="SUSPENDED"${filters.status === 'SUSPENDED' ? ' selected' : ''}>Suspended</option></select></label><label class="field"><span>Sort</span><select name="sort"><option value="created_desc"${filters.sort === 'created_desc' ? ' selected' : ''}>Newest</option><option value="created_asc"${filters.sort === 'created_asc' ? ' selected' : ''}>Oldest</option><option value="name_asc"${filters.sort === 'name_asc' ? ' selected' : ''}>Name A-Z</option><option value="name_desc"${filters.sort === 'name_desc' ? ' selected' : ''}>Name Z-A</option></select></label><button class="button button-primary" type="submit">Apply</button></form>
+      ${state.adminUsers.length ? `<div class="admin-table-wrap"><table class="admin-table"><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th>Registered</th><th>Actions</th></tr></thead><tbody>${state.adminUsers.map((user) => `<tr><td>${escapeHtml(user.full_name)}</td><td>${escapeHtml(user.email)}</td><td>${escapeHtml(user.role)}</td><td><span class="status-pill ${user.account_status === 'SUSPENDED' ? 'danger-text' : 'is-accepted'}">${escapeHtml(user.account_status)}</span></td><td>${escapeHtml(String(user.created_at || '').slice(0, 10))}</td><td><button class="icon-button" data-admin-user-detail="${Number(user.id)}">Details</button><button class="icon-button" data-admin-user-status="${Number(user.id)}" data-status="${user.account_status === 'SUSPENDED' ? 'ACTIVE' : 'SUSPENDED'}">${user.account_status === 'SUSPENDED' ? 'Reactivate' : 'Suspend'}</button><button class="icon-button danger-text" data-admin-user-delete="${Number(user.id)}">Delete</button></td></tr>`).join('')}</tbody></table></div>` : emptyState('No users found', 'Try changing the search or filters.')}
+    </section>`;
+}
+
+async function adminUserDetailView(id) {
+  const result = await api(`/api/admin/users/${id}`);
+  const user = result.user;
+  state.adminCurrentUser = user;
+  return `${heading('User Details', 'Account information and training-related counts.', '<button class="button button-secondary" data-view="users">Back</button>')}
+    <section class="content-section profile-section"><dl><div><dt>Name</dt><dd>${escapeHtml(user.full_name)}</dd></div><div><dt>Email</dt><dd>${escapeHtml(user.email)}</dd></div><div><dt>Role</dt><dd>${escapeHtml(user.role)}</dd></div><div><dt>Status</dt><dd>${escapeHtml(user.account_status)}</dd></div><div><dt>Registered</dt><dd>${escapeHtml(String(user.created_at || ''))}</dd></div><div><dt>Applications</dt><dd>${Number(user.applications)}</dd></div><div><dt>Programs</dt><dd>${Number(user.programs)}</dd></div><div><dt>Assignments</dt><dd>${Number(user.assignments)}</dd></div></dl>
+      <form class="admin-edit-form" id="admin-user-edit"><label class="field"><span>Full name</span><input name="full_name" value="${escapeHtml(user.full_name)}" maxlength="100" required></label><label class="field"><span>Email</span><input name="email" type="email" value="${escapeHtml(user.email)}" maxlength="254" required></label><button class="button button-primary" type="submit">Save changes</button></form>
+    </section>`;
+}
+
+function adminSportsView() {
+  const edit = state.adminSportEdit;
+  return `${heading('Sports Management', 'Manage the disciplines available to new training plans.', '')}
+    <section class="content-section"><form class="admin-edit-form" id="admin-sport-form"><label class="field"><span>Sport name</span><input name="name" maxlength="80" required value="${escapeHtml(edit?.name || '')}"></label><label class="field field-wide"><span>Description</span><textarea name="description" maxlength="500" rows="3">${escapeHtml(edit?.description || '')}</textarea></label><button class="button button-primary" type="submit">${edit ? 'Update sport' : 'Add sport'}</button>${edit ? '<button class="button button-secondary" type="button" data-action="cancel-sport-edit">Cancel</button>' : ''}</form></section>
+    <section class="content-section"><div class="admin-table-wrap"><table class="admin-table"><thead><tr><th>Name</th><th>Description</th><th>Status</th><th>Related records</th><th>Actions</th></tr></thead><tbody>${state.adminSports.map((sport) => `<tr><td>${escapeHtml(sport.name)}</td><td>${escapeHtml(sport.description || '')}</td><td><span class="status-pill ${sport.status === 'ACTIVE' ? 'is-accepted' : 'danger-text'}">${escapeHtml(sport.status)}</span></td><td>${Number(sport.related_records || 0)}</td><td><button class="icon-button" data-admin-sport-edit="${Number(sport.id)}">Edit</button><button class="icon-button" data-admin-sport-status="${Number(sport.id)}" data-status="${sport.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE'}">${sport.status === 'ACTIVE' ? 'Deactivate' : 'Activate'}</button><button class="icon-button danger-text" data-admin-sport-delete="${Number(sport.id)}">Delete</button></td></tr>`).join('')}</tbody></table></div></section>`;
+}
+
+function adminApplicationsView() {
+  const rows = state.adminApplications.map((item) => {
+    const statusClass = item.status === 'accepted' ? 'is-accepted' : item.status === 'rejected' ? 'danger-text' : 'upcoming';
+    const actions = item.status === 'pending'
+      ? `<button class="icon-button" data-admin-application="${Number(item.id)}" data-status="accepted">Approve</button><button class="icon-button danger-text" data-admin-application="${Number(item.id)}" data-status="rejected">Reject</button>`
+      : '';
+    return `<article class="request-row"><div><strong>${escapeHtml(item.athlete_name)} -&gt; ${escapeHtml(item.coach_name)}</strong><small>${escapeHtml(item.message || 'No application message')}</small></div><span class="status-pill ${statusClass}">${escapeHtml(item.status)}</span>${actions}</article>`;
+  }).join('');
+  return `${heading('Coach Applications', 'Review pending, approved, and rejected coach applications.', '')}
+    <section class="content-section"><div class="request-list">${rows}</div>${!state.adminApplications.length ? emptyState('No applications', 'Coach applications will appear here.') : ''}</section>`;
+}
+
+function adminAuditView() {
+  return `${heading('Audit Logs', 'Read-only records of important administrative activity.', '')}
+    <section class="content-section"><form class="admin-filter-form" id="admin-audit-filter"><label class="field"><span>Search</span><input name="search"></label><label class="field"><span>Action</span><input name="action" placeholder="user_suspended"></label><label class="field"><span>From</span><input name="from" type="date"></label><label class="field"><span>To</span><input name="to" type="date"></label><button class="button button-primary" type="submit">Filter</button></form>
+      ${state.adminAudit.length ? `<div class="admin-table-wrap"><table class="admin-table"><thead><tr><th>Time</th><th>Administrator</th><th>Action</th><th>Entity</th><th>Outcome</th></tr></thead><tbody>${state.adminAudit.map((log) => `<tr><td>${escapeHtml(String(log.created_at || '').slice(0, 19).replace('T', ' '))}</td><td>${escapeHtml(log.administrator_name || 'System')}</td><td>${escapeHtml(log.action)}</td><td>${escapeHtml(log.resource_type || '-')} ${log.resource_id ? `#${Number(log.resource_id)}` : ''}</td><td>${escapeHtml(log.outcome)}</td></tr>`).join('')}</tbody></table></div>` : emptyState('No audit records', 'No activity matches the current filters.')}
+    </section>`;
+}
+
+function adminProfileView() {
+  return `${heading('Account Settings', 'Update your administrator profile and password.', '')}
+    <section class="content-section profile-section"><dl><div><dt>Name</dt><dd>${escapeHtml(state.user.full_name)}</dd></div><div><dt>Email</dt><dd>${escapeHtml(state.user.email)}</dd></div><div><dt>Role</dt><dd>Administrator</dd></div></dl><form class="admin-edit-form" id="admin-profile-form"><label class="field"><span>Full name</span><input name="full_name" value="${escapeHtml(state.user.full_name)}" maxlength="100" required></label><label class="field"><span>Email</span><input name="email" type="email" value="${escapeHtml(state.user.email)}" maxlength="254" required></label><label class="field"><span>New password</span><input name="password" type="password" minlength="8" placeholder="Leave blank to keep current password"></label><button class="button button-primary" type="submit">Save profile</button></form></section>`;
+}
+
 function heading(title, description, action = '') {
   return `<div class="page-heading"><div><p class="eyebrow">${state.user.role === 'coach' ? 'COACH SPACE' : 'ATHLETE SPACE'}</p><h1>${escapeHtml(title)}</h1><p>${escapeHtml(description)}</p></div>${action}</div>`;
 }
@@ -186,6 +289,7 @@ function emptyState(title, message, action = '') {
 }
 
 async function dashboardView() {
+  if (state.user.role === 'admin') return adminDashboardView();
   if (state.user.role === 'coach') {
     const pending = state.applications.filter((application) => application.status === 'pending').length;
     const assignments = await api('/api/coach/summary');
@@ -307,7 +411,7 @@ function editorView() {
     <form class="editor-form" id="program-form">
       <section class="content-section form-section"><div class="section-heading"><div><p class="eyebrow">PROGRAM DETAILS</p><h2>Plan basics</h2></div></div>
         <div class="form-grid"><label class="field"><span>Program name</span><input name="name" maxlength="120" required value="${escapeHtml(editor.name)}"></label>
-          <label class="field"><span>Primary sport</span><select name="sport">${['Swimming', 'Cycling', 'Running', 'Triathlon', 'Duathlon', 'Aquathlon'].map((sport) => `<option${editor.sport === sport ? ' selected' : ''}>${sport}</option>`).join('')}</select></label>
+          <label class="field"><span>Primary sport</span><select name="sport">${(state.sports.length ? state.sports.filter((sport) => !['Strength', 'Recovery', 'Rest'].includes(sport.name)).map((sport) => sport.name) : ['Swimming', 'Cycling', 'Running', 'Triathlon', 'Duathlon', 'Aquathlon']).map((sport) => `<option${editor.sport === sport ? ' selected' : ''}>${escapeHtml(sport)}</option>`).join('')}</select></label>
           <label class="field"><span>Goal</span><input name="goal" maxlength="200" required value="${escapeHtml(editor.goal)}"></label>
           <label class="field"><span>Duration (weeks)</span><input name="duration_weeks" type="number" min="1" max="52" required value="${Number(editor.duration_weeks)}"></label>
           <label class="field"><span>Start date</span><input name="start_date" type="date" value="${escapeHtml(editor.start_date)}"></label>
@@ -325,7 +429,7 @@ function editorView() {
 
 function sessionEditorFields(day, period, session) {
   const key = `${day}-${period}`;
-  const sports = SPORTS.map((sport) => `<option${session && session.sport === sport ? ' selected' : ''}>${sport}</option>`).join('');
+  const sports = (state.sports.length ? state.sports.map((sport) => sport.name) : SPORTS).map((sport) => `<option${session && session.sport === sport ? ' selected' : ''}>${escapeHtml(sport)}</option>`).join('');
   return `<fieldset class="session-fields"><legend>${period}</legend>
     <label class="field"><span>Workout name</span><input data-session="${key}" data-field="title" maxlength="120" value="${escapeHtml(session?.title || '')}" placeholder="Empty or Rest"></label>
     <div class="compact-grid"><label class="field"><span>Discipline</span><select data-session="${key}" data-field="sport">${sports}</select></label><label class="field"><span>Minutes</span><input data-session="${key}" data-field="duration_minutes" type="number" min="0" max="1440" value="${Number(session?.duration_minutes) || ''}" placeholder="Optional"></label><label class="field"><span>Distance km</span><input data-session="${key}" data-field="distance_km" type="number" min="0" max="1000" step="0.1" value="${Number(session?.distance_km) || ''}" placeholder="Optional"></label></div>
@@ -420,6 +524,11 @@ async function renderView() {
     let content;
     switch (state.view) {
       case 'dashboard': content = await dashboardView(); break;
+      case 'users': content = adminUsersView(); break;
+      case 'user-detail': content = await adminUserDetailView(state.adminCurrentUserId); break;
+      case 'sports': content = adminSportsView(); break;
+      case 'applications': content = adminApplicationsView(); break;
+      case 'audit': content = adminAuditView(); break;
       case 'programs': content = programsView(); break;
       case 'requests': content = requestsView(); break;
       case 'athletes': content = athletesView(); break;
@@ -428,7 +537,7 @@ async function renderView() {
       case 'editor': content = editorView(); break;
       case 'program': content = scheduleView(); break;
       case 'assignment': content = assignmentView(); break;
-      case 'profile': content = profileView(); break;
+      case 'profile': content = state.user.role === 'admin' ? adminProfileView() : profileView(); break;
       default: content = await dashboardView();
     }
     shell(content);
@@ -534,6 +643,14 @@ appRoot.addEventListener('click', async (event) => {
     await renderView();
     return;
   }
+  if (target.dataset.action === 'auth-admin-login') {
+    renderAuth('admin-login');
+    return;
+  }
+  if (target.dataset.action === 'auth-user-login') {
+    renderAuth('login');
+    return;
+  }
   if (target.dataset.action === 'auth-toggle') {
     renderAuth(document.querySelector('[name="role"]') ? 'login' : 'register');
     return;
@@ -602,6 +719,72 @@ appRoot.addEventListener('click', async (event) => {
       const result = await api(`/api/programs/${target.dataset.deleteProgram}`, { method: 'DELETE' });
       flash(result.message);
       await loadWorkspace();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (target.dataset.adminUserDetail) {
+    state.adminCurrentUserId = Number(target.dataset.adminUserDetail);
+    state.view = 'user-detail';
+    await renderView();
+    return;
+  }
+  if (target.dataset.adminUserStatus) {
+    const status = target.dataset.status;
+    if (!window.confirm(status === 'SUSPENDED' ? 'Suspend this account? Existing sessions will be invalidated.' : 'Reactivate this account?')) return;
+    try {
+      await api(`/api/admin/users/${target.dataset.adminUserStatus}/status`, { method: 'PATCH', body: JSON.stringify({ account_status: status }) });
+      flash(status === 'SUSPENDED' ? 'Account suspended.' : 'Account reactivated.');
+      await renderAdminWorkspace();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (target.dataset.adminUserDelete) {
+    if (!window.confirm('Delete this coach or athlete account? Associated application and training relationships will be removed.')) return;
+    try {
+      await api(`/api/admin/users/${target.dataset.adminUserDelete}`, { method: 'DELETE' });
+      flash('Account deleted.');
+      await renderAdminWorkspace();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (target.dataset.adminSportEdit) {
+    const sport = state.adminSports.find((entry) => Number(entry.id) === Number(target.dataset.adminSportEdit));
+    state.adminSportEdit = sport || null;
+    await renderView();
+    return;
+  }
+  if (target.dataset.action === 'cancel-sport-edit') {
+    state.adminSportEdit = null;
+    await renderView();
+    return;
+  }
+  if (target.dataset.adminSportStatus) {
+    const status = target.dataset.status;
+    if (!window.confirm(`${status === 'INACTIVE' ? 'Deactivate' : 'Activate'} this sport?`)) return;
+    try {
+      await api(`/api/admin/sports/${target.dataset.adminSportStatus}/status`, { method: 'PATCH', body: JSON.stringify({ status }) });
+      flash(status === 'INACTIVE' ? 'Sport deactivated.' : 'Sport activated.');
+      await renderAdminWorkspace();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (target.dataset.adminSportDelete) {
+    if (!window.confirm('Delete this sport? Deletion is only allowed when no training records reference it.')) return;
+    try {
+      await api(`/api/admin/sports/${target.dataset.adminSportDelete}`, { method: 'DELETE' });
+      flash('Sport deleted.');
+      state.adminSportEdit = null;
+      await renderAdminWorkspace();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (target.dataset.adminApplication) {
+    const status = target.dataset.status;
+    if (!window.confirm(`${status === 'accepted' ? 'Approve' : 'Reject'} this coach application?`)) return;
+    try {
+      await api(`/api/admin/applications/${target.dataset.adminApplication}`, { method: 'PUT', body: JSON.stringify({ status }) });
+      flash(status === 'accepted' ? 'Application approved.' : 'Application rejected.');
+      await renderAdminWorkspace();
     } catch (error) { flash(error.message, true); }
     return;
   }
@@ -689,6 +872,57 @@ appRoot.addEventListener('change', async (event) => {
 });
 
 appRoot.addEventListener('submit', async (event) => {
+  if (event.target.id === 'admin-users-filter') {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.target));
+    state.adminFilters = values;
+    await renderAdminWorkspace();
+    return;
+  }
+  if (event.target.id === 'admin-audit-filter') {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.target));
+    const query = new URLSearchParams(values);
+    try {
+      state.adminAudit = (await api(`/api/admin/audit?limit=100&${query}`)).logs || [];
+      await renderView();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (event.target.id === 'admin-sport-form') {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.target));
+    try {
+      const editing = !!state.adminSportEdit;
+      if (editing) await api(`/api/admin/sports/${state.adminSportEdit.id}`, { method: 'PUT', body: JSON.stringify(values) });
+      else await api('/api/admin/sports', { method: 'POST', body: JSON.stringify(values) });
+      state.adminSportEdit = null;
+      flash(editing ? 'Sport updated.' : 'Sport saved.');
+      await renderAdminWorkspace();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (event.target.id === 'admin-user-edit') {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.target));
+    try {
+      await api(`/api/admin/users/${state.adminCurrentUserId}`, { method: 'PUT', body: JSON.stringify(values) });
+      flash('User updated.');
+      await renderView();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
+  if (event.target.id === 'admin-profile-form') {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(event.target));
+    try {
+      const result = await api('/api/admin/profile', { method: 'PUT', body: JSON.stringify(values) });
+      state.user = result.user;
+      flash(result.message);
+      await renderView();
+    } catch (error) { flash(error.message, true); }
+    return;
+  }
   if (event.target.matches('.apply-form')) {
     event.preventDefault();
     const submit = event.target.querySelector('[type="submit"]');

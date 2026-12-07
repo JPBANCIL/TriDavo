@@ -93,6 +93,21 @@ test('imports all eight tables, preserves IDs and private records, verifies coun
   }
 });
 
+test('administrator migration is additive and legacy migration is not startup-applied', () => {
+  const migrationSql = fs.readFileSync(path.join(__dirname, '..', 'database', 'migrations', '002_admin_module.sql'), 'utf8');
+  const legacySql = fs.readFileSync(path.join(__dirname, '..', 'database', 'migrations', '001_add_shared_workout_links.sql'), 'utf8');
+  const schemaSql = fs.readFileSync(path.join(__dirname, '..', 'database', 'schema.sql'), 'utf8');
+
+  assert.match(migrationSql, /ADD COLUMN IF NOT EXISTS account_status/);
+  assert.match(migrationSql, /CREATE TABLE IF NOT EXISTS sports/);
+  assert.match(migrationSql, /ON CONFLICT DO NOTHING/);
+  assert.match(migrationSql, /ADD COLUMN IF NOT EXISTS user_id/);
+  assert.doesNotMatch(migrationSql, /DROP TABLE|TRUNCATE|DELETE FROM users|DROP COLUMN/);
+  assert.doesNotMatch(schemaSql, /migrations\/001|migrations\/002/);
+  assert.match(legacySql, /ALTER TABLE workouts/);
+  assert.doesNotMatch(schemaSql, /ALTER TABLE workouts/);
+});
+
 test('get and all use the active transaction client by default', async () => {
   const requests = [];
   database.replacePool({

@@ -12,11 +12,12 @@ class PostgresSessionStore extends session.Store {
 
   set(sid, sess, callback) {
     const expires = sess && sess.cookie && sess.cookie.expires ? new Date(sess.cookie.expires) : null;
+    const userId = sess && Number.isInteger(sess.userId) ? sess.userId : null;
     database.run(`
-      INSERT INTO sessions (sid, sess, expires)
-      VALUES (?, ?, ?)
-      ON CONFLICT (sid) DO UPDATE SET sess = EXCLUDED.sess, expires = EXCLUDED.expires
-    `, [sid, JSON.stringify(sess || {}), expires])
+      INSERT INTO sessions (sid, sess, expires, user_id)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT (sid) DO UPDATE SET sess = EXCLUDED.sess, expires = EXCLUDED.expires, user_id = EXCLUDED.user_id
+    `, [sid, JSON.stringify(sess || {}), expires, userId])
       .then(() => callback && callback())
       .catch((error) => callback ? callback(error) : null);
   }
@@ -29,7 +30,8 @@ class PostgresSessionStore extends session.Store {
 
   touch(sid, sess, callback) {
     const expires = sess && sess.cookie && sess.cookie.expires ? new Date(sess.cookie.expires) : null;
-    database.run('UPDATE sessions SET expires = ? WHERE sid = ?', [expires, sid])
+    const userId = sess && Number.isInteger(sess.userId) ? sess.userId : null;
+    database.run('UPDATE sessions SET expires = ?, user_id = ? WHERE sid = ?', [expires, userId, sid])
       .then(() => callback && callback())
       .catch((error) => callback ? callback(error) : null);
   }

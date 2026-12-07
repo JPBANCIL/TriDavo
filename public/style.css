@@ -253,6 +253,24 @@ button:disabled { cursor: wait; opacity: .58; }
   .schedule-actions { max-width: 390px; }
 }
 
+.admin-filter-form, .admin-edit-form {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(140px, 1fr)) auto;
+  align-items: end;
+  gap: 12px;
+}
+
+.admin-edit-form { grid-template-columns: repeat(2, minmax(180px, 1fr)); }
+.admin-edit-form .field-wide { grid-column: 1 / -1; }
+.admin-edit-form .button { width: fit-content; }
+
+.admin-table-wrap { overflow-x: auto; }
+.admin-table { width: 100%; border-collapse: collapse; font-size: .82rem; }
+.admin-table th, .admin-table td { padding: 12px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+.admin-table th { color: var(--muted); font-size: .72rem; text-transform: uppercase; }
+.admin-table td:last-child { min-width: 220px; }
+.admin-table td .icon-button { display: inline-flex; margin: 2px 4px 2px 0; }
+
 @media (max-width: 760px) {
   .auth-layout { grid-template-columns: 1fr; }
   .auth-aside { min-height: 240px; padding: 82px 24px 28px; }

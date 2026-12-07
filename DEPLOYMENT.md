@@ -20,6 +20,10 @@ Render supplies `PORT`; do not hardcode it. The server binds to `0.0.0.0`. Attac
 NODE_ENV=production
 DATABASE_URL=<PostgreSQL connection URL from your provider>
 SESSION_SECRET=<at-least-32-random-characters>
+
+# Optional, remove after initial administrator setup
+# Identity is fixed to TRIDAVSUR Administrator / admin@tridavo.com
+ADMIN_PASSWORD=<strong-random-password>
 ```
 
 Generate a secret with `openssl rand -base64 32` and enter it directly in Render. Do not commit credentials. Production requires `DATABASE_URL` and a `SESSION_SECRET` of at least 32 characters. PostgreSQL TLS is enabled with provider-compatible settings by default. Use `PGSSLMODE=verify-full` where the provider certificate chain supports full verification.

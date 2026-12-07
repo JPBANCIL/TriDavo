@@ -71,7 +71,7 @@ app.use(session({
 
 app.use('/api', (request, response, next) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method)) return next();
-  if (!request.is('application/json')) {
+  if (request.method !== 'DELETE' && !request.is('application/json')) {
     return response.status(415).json({ message: 'Send changes as an application/json request.' });
   }
 
@@ -90,7 +90,7 @@ app.use('/api', (request, response, next) => {
 
 const authLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 20,
+  max: process.env.NODE_ENV === 'test' ? 1000 : 20,
   standardHeaders: true,
   legacyHeaders: false,
   message: { message: 'Too many authentication attempts. Please try again later.' }
@@ -99,7 +99,11 @@ const authLimiter = rateLimit({
 app.use('/api', async (request, response, next) => {
   try {
     if (request.session.userId) {
-      request.user = await database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [request.session.userId]);
+      request.user = await database.get('SELECT id, full_name, email, role, account_status FROM users WHERE id = ?', [request.session.userId]);
+      if (!request.user || request.user.account_status === 'SUSPENDED') {
+        await new Promise((resolve) => request.session.destroy(() => resolve()));
+        request.user = null;
+      }
     }
     next();
   } catch (error) {
@@ -109,7 +113,7 @@ app.use('/api', async (request, response, next) => {
 
 function publicUser(user) {
   if (!user) return null;
-  return { id: user.id, full_name: user.full_name, email: user.email, role: user.role };
+  return { id: user.id, full_name: user.full_name, email: user.email, role: user.role, account_status: user.account_status || 'ACTIVE' };
 }
 
 function requireLogin(request, response, next) {
@@ -131,6 +135,8 @@ function requireRole(role) {
   };
 }
 
+const requireAdmin = [requireLogin, requireRole('admin')];
+
 function normalizeEmail(value) {
   return String(value || '').trim().toLowerCase();
 }
@@ -141,6 +147,35 @@ function validText(value, minLength = 1) {
 
 function isValidUserRole(value) {
   return value === 'coach' || value === 'athlete';
+}
+
+const INITIAL_ADMIN_NAME = 'TRIDAVSUR Administrator';
+const INITIAL_ADMIN_EMAIL = 'admin@tridavo.com';
+
+async function ensureInitialAdministrator() {
+  const name = INITIAL_ADMIN_NAME;
+  const email = INITIAL_ADMIN_EMAIL;
+  const password = String(process.env.ADMIN_PASSWORD || '');
+  if (process.env.ADMIN_PASSWORD === undefined) return null;
+
+  if (password.length < 8 || password.length > 72 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) {
+    throw new Error('ADMIN_PASSWORD must contain at least 8 characters including a letter and number.');
+  }
+
+  const existing = await database.get('SELECT id, role FROM users WHERE LOWER(email) = ?', [email]);
+  if (existing) {
+    if (existing.role === 'admin') return existing;
+    throw new Error('Administrator bootstrap email belongs to an existing non-administrator account.');
+  }
+
+  const passwordHash = await bcrypt.hash(password, 10);
+  const result = await database.run(
+    'INSERT INTO users (full_name, email, password_hash, role, account_status) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING RETURNING id',
+    [name, email, passwordHash, 'admin', 'ACTIVE']
+  );
+  if (!result.rows[0]) throw new Error('Administrator bootstrap could not create the initial account safely.');
+  await addAuditLog(result.rows[0].id, 'initial_administrator_created', 'user', result.rows[0].id, 'success', { role: 'admin' });
+  return database.get('SELECT id, role FROM users WHERE id = ?', [result.rows[0].id]);
 }
 
 async function addAuditLog(actorUserId, action, resourceType, resourceId, outcome, metadata = {}) {
@@ -264,8 +299,10 @@ async function createProgramForUser(request, response) {
   const durationWeeks = Number(body.duration_weeks || (Array.isArray(body.weeks) ? body.weeks.length : 1));
   const startDate = body.start_date ? String(body.start_date).slice(0, 10) : null;
   const rawWeeks = Array.isArray(body.weeks) ? body.weeks : [];
+  const activeProgramSports = await database.all("SELECT name FROM sports WHERE status = 'ACTIVE'");
+  const activeProgramNames = activeProgramSports.map((entry) => entry.name);
 
-  if (!fullName || fullName.length > 120 || !VALID_PROGRAM_SPORTS.includes(sport) || !goal || goal.length > 200 || description.length > 4000) {
+  if (!fullName || fullName.length > 120 || !activeProgramNames.includes(sport) || !goal || goal.length > 200 || description.length > 4000) {
     return response.status(400).json({ message: 'Provide a valid program name, supported sport, goal, and description.' });
   }
   if (!Number.isInteger(durationWeeks) || durationWeeks < 1 || durationWeeks > 52 || rawWeeks.length > 52) {
@@ -311,7 +348,9 @@ async function createProgramForUser(request, response) {
       const duration = Number(session.duration_minutes || 0);
       const distance = Number(session.distance_km || 0);
       const slot = `${day}:${period}`;
-      if (!VALID_DAYS.includes(day) || !VALID_SESSION_PERIODS.includes(period) || !title || title.length > 120 || !VALID_SESSION_SPORTS.includes(sessionSport)) {
+      const activeSessionSports = await database.all("SELECT name FROM sports WHERE status = 'ACTIVE'");
+      const activeSessionNames = activeSessionSports.map((entry) => entry.name);
+      if (!VALID_DAYS.includes(day) || !VALID_SESSION_PERIODS.includes(period) || !title || title.length > 120 || !activeSessionNames.includes(sessionSport)) {
         return response.status(400).json({ message: 'Each session needs a valid day, AM/PM period, workout name, and discipline.' });
       }
       if (!Number.isInteger(duration) || duration < 0 || duration > 1440 || !Number.isFinite(distance) || distance < 0 || distance > 1000) {
@@ -417,6 +456,11 @@ app.post('/api/auth/login', authLimiter, async (request, response) => {
       return response.status(401).json({ message: 'Email or password is incorrect.' });
     }
 
+    if (user.account_status === 'SUSPENDED') {
+      addAuditLog(user.id, 'login_failed', 'user', user.id, 'denied', { reason: 'account_suspended' });
+      return response.status(403).json({ message: 'This account is suspended.' });
+    }
+
     const validPassword = await bcrypt.compare(password, user.password_hash);
     if (!validPassword) {
       addAuditLog(user.id, 'login_failed', 'user', user.id, 'denied', { reason: 'invalid_password' });
@@ -434,6 +478,7 @@ app.post('/api/auth/login', authLimiter, async (request, response) => {
         }
         const safeUser = publicUser(user);
         addAuditLog(user.id, 'login_success', 'user', user.id, 'success', { role: user.role });
+        if (user.role === 'admin') addAuditLog(user.id, 'administrator_login', 'session', user.id, 'success', { role: 'admin' });
         response.json({ message: 'Welcome back.', user: safeUser });
       });
     });
@@ -464,8 +509,13 @@ app.get('/api/auth/me', asyncRoute(async (request, response) => {
   if (!request.session.userId) {
     return response.json({ user: null });
   }
-  const user = await database.get('SELECT id, full_name, email, role FROM users WHERE id = ?', [request.session.userId]);
+  const user = await database.get('SELECT id, full_name, email, role, account_status FROM users WHERE id = ?', [request.session.userId]);
   response.json({ user: publicUser(user) });
+}));
+
+app.get('/api/sports', requireLogin, asyncRoute(async (request, response) => {
+  const sports = await database.all("SELECT id, name, description FROM sports WHERE status = 'ACTIVE' ORDER BY name ASC");
+  response.json({ sports });
 }));
 
 app.get('/api/coaches', requireLogin, asyncRoute(async (request, response) => {
@@ -835,7 +885,8 @@ app.put('/api/programs/:id', requireLogin, asyncRoute(async (request, response) 
   const description = String(body.description || '').trim();
   const weeks = body.weeks;
   const durationWeeks = Number(body.duration_weeks || (Array.isArray(weeks) ? weeks.length : 0));
-  const validSports = ['Swimming', 'Cycling', 'Running', 'Triathlon', 'Duathlon', 'Aquathlon'];
+  const activeSports = await database.all("SELECT name FROM sports WHERE status = 'ACTIVE'");
+  const validSports = activeSports.map((entry) => entry.name);
 
   if (!name || name.length > 120 || !validSports.includes(sport) || !goal || goal.length > 200 || description.length > 4000) {
     return response.status(400).json({ message: 'Provide a valid name, supported sport, goal, and description.' });
@@ -875,7 +926,7 @@ app.put('/api/programs/:id', requireLogin, asyncRoute(async (request, response) 
       if (!VALID_DAYS.includes(day) || !VALID_SESSION_PERIODS.includes(period) || !title || title.length > 120) {
         return response.status(400).json({ message: 'Each session needs a valid day, AM/PM period, and workout name.' });
       }
-      if (!sessionSport || sessionSport.length > 40 || !Number.isInteger(duration) || duration < 0 || duration > 1440 || !Number.isFinite(distance) || distance < 0 || distance > 1000) {
+      if (!sessionSport || sessionSport.length > 40 || !validSports.includes(sessionSport) || !Number.isInteger(duration) || duration < 0 || duration > 1440 || !Number.isFinite(distance) || distance < 0 || distance > 1000) {
         return response.status(400).json({ message: 'Check the session discipline, duration, and distance values.' });
       }
       const duplicateSlot = normalizedSessions.some((entry) => entry.day_of_week === day && entry.session_period === period);
@@ -1133,6 +1184,274 @@ app.put('/api/assignment-sessions/:id/complete', requireLogin, asyncRoute(async 
   response.json({ message: completed ? 'Workout marked complete.' : 'Workout marked incomplete.', session: sanitizeProgramSession(saved) });
 }));
 
+app.get('/api/admin/dashboard', ...requireAdmin, asyncRoute(async (request, response) => {
+  const stats = await database.get(`
+    SELECT
+      (SELECT COUNT(*) FROM users) AS total_users,
+      (SELECT COUNT(*) FROM users WHERE role = 'coach') AS total_coaches,
+      (SELECT COUNT(*) FROM users WHERE role = 'athlete') AS total_athletes,
+      (SELECT COUNT(*) FROM sports) AS total_sports,
+      (SELECT COUNT(*) FROM coach_applications WHERE status = 'pending') AS pending_applications,
+      (SELECT COUNT(*) FROM programs) AS total_programs
+  `);
+  const recentActivity = await database.all(`
+    SELECT al.id, al.action, al.resource_type, al.resource_id, al.outcome, al.metadata, al.created_at,
+           u.full_name AS administrator_name
+    FROM audit_logs al
+    LEFT JOIN users u ON u.id = al.actor_user_id
+    ORDER BY al.created_at DESC, al.id DESC
+    LIMIT 12
+  `);
+  response.json({
+    stats: {
+      total_users: Number(stats.total_users || 0),
+      total_coaches: Number(stats.total_coaches || 0),
+      total_athletes: Number(stats.total_athletes || 0),
+      total_sports: Number(stats.total_sports || 0),
+      pending_applications: Number(stats.pending_applications || 0),
+      total_programs: Number(stats.total_programs || 0),
+    },
+    recent_activity: recentActivity,
+  });
+}));
+
+app.get('/api/admin/users', ...requireAdmin, asyncRoute(async (request, response) => {
+  const search = String(request.query.search || '').trim();
+  const role = String(request.query.role || '').trim().toLowerCase();
+  const status = String(request.query.status || '').trim().toUpperCase();
+  const sort = String(request.query.sort || 'created_desc').trim();
+  const page = Math.max(1, Number.parseInt(request.query.page || '1', 10) || 1);
+  const limit = Math.min(100, Math.max(1, Number.parseInt(request.query.limit || '25', 10) || 25));
+  if (role && !['coach', 'athlete'].includes(role)) return response.status(400).json({ message: 'Filter by coach or athlete role.' });
+  if (status && !['ACTIVE', 'SUSPENDED'].includes(status)) return response.status(400).json({ message: 'Filter by ACTIVE or SUSPENDED status.' });
+
+  const conditions = ["role IN ('coach', 'athlete')"];
+  const params = [];
+  if (search) { const needle = `%${search.toLowerCase()}%`; params.push(needle, needle); conditions.push('(LOWER(full_name) LIKE ? OR LOWER(email) LIKE ?)'); }
+  if (role) { params.push(role); conditions.push('role = ?'); }
+  if (status) { params.push(status); conditions.push('account_status = ?'); }
+  const where = conditions.join(' AND ');
+  const orderBy = sort === 'name_asc' ? 'full_name ASC, id ASC' : sort === 'name_desc' ? 'full_name DESC, id DESC' : sort === 'created_asc' ? 'created_at ASC, id ASC' : 'created_at DESC, id DESC';
+  const count = await database.get(`SELECT COUNT(*) AS count FROM users WHERE ${where}`, params);
+  params.push(limit, (page - 1) * limit);
+  const users = await database.all(`SELECT id, full_name, email, role, account_status, created_at, updated_at FROM users WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`, params);
+  response.json({ users, total: Number(count.count || 0), page, limit });
+}));
+
+app.get('/api/admin/users/:id', ...requireAdmin, asyncRoute(async (request, response) => {
+  const user = await database.get('SELECT id, full_name, email, role, account_status, created_at, updated_at FROM users WHERE id = ? AND role IN (?, ?)', [request.params.id, 'coach', 'athlete']);
+  if (!user) return response.status(404).json({ message: 'User not found.' });
+  const details = await database.get(`
+    SELECT
+      (SELECT COUNT(*) FROM coach_applications ca WHERE ca.coach_id = u.id OR ca.athlete_id = u.id) AS applications,
+      (SELECT COUNT(*) FROM programs p WHERE p.owner_user_id = u.id OR p.coach_id = u.id OR p.athlete_id = u.id) AS programs,
+      (SELECT COUNT(*) FROM program_assignments pa WHERE pa.coach_id = u.id OR pa.athlete_id = u.id) AS assignments
+    FROM users u WHERE u.id = ?
+  `, [user.id]);
+  response.json({ user: { ...user, applications: Number(details.applications || 0), programs: Number(details.programs || 0), assignments: Number(details.assignments || 0) } });
+}));
+
+app.put('/api/admin/users/:id', ...requireAdmin, asyncRoute(async (request, response) => {
+  const userId = Number(request.params.id);
+  if (!Number.isInteger(userId) || userId === request.user.id) {
+    if (userId === request.user.id) return response.status(400).json({ message: 'Use account settings for your own administrator profile.' });
+    return response.status(400).json({ message: 'Invalid user.' });
+  }
+  const fullName = String((request.body || {}).full_name || '').trim();
+  const email = normalizeEmail((request.body || {}).email);
+  if (!validText(fullName, 2) || fullName.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return response.status(400).json({ message: 'Provide a valid name and email address.' });
+  const existing = await database.get('SELECT id FROM users WHERE LOWER(email) = ? AND id <> ?', [email, userId]);
+  if (existing) return response.status(409).json({ message: 'An account with that email already exists.' });
+  const target = await database.get('SELECT id, role FROM users WHERE id = ? AND role IN (?, ?)', [userId, 'coach', 'athlete']);
+  if (!target) return response.status(404).json({ message: 'User not found.' });
+  await database.run('UPDATE users SET full_name = ?, email = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [fullName, email, userId]);
+  await addAuditLog(request.user.id, 'user_updated', 'user', userId, 'success', { role: target.role });
+  const saved = await database.get('SELECT id, full_name, email, role, account_status, created_at, updated_at FROM users WHERE id = ?', [userId]);
+  response.json({ message: 'User updated.', user: saved });
+}));
+
+app.patch('/api/admin/users/:id/status', ...requireAdmin, asyncRoute(async (request, response) => {
+  const userId = Number(request.params.id);
+  if (userId === request.user.id) return response.status(400).json({ message: 'Administrators cannot suspend or reactivate their own account.' });
+  const status = String((request.body || {}).account_status || '').trim().toUpperCase();
+  if (!['ACTIVE', 'SUSPENDED'].includes(status)) return response.status(400).json({ message: 'Use ACTIVE or SUSPENDED status.' });
+  const target = await database.get('SELECT id, role, account_status FROM users WHERE id = ? AND role IN (?, ?)', [userId, 'coach', 'athlete']);
+  if (!target) return response.status(404).json({ message: 'User not found.' });
+  await database.transaction(async () => {
+    await database.run('UPDATE users SET account_status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [status, userId]);
+    if (status === 'SUSPENDED') await database.run('DELETE FROM sessions WHERE user_id = ?', [userId]);
+  });
+  await addAuditLog(request.user.id, status === 'SUSPENDED' ? 'user_suspended' : 'user_reactivated', 'user', userId, 'success', { previous_status: target.account_status, status });
+  response.json({ message: status === 'SUSPENDED' ? 'Account suspended.' : 'Account reactivated.', account_status: status });
+}));
+
+app.delete('/api/admin/users/:id', ...requireAdmin, asyncRoute(async (request, response) => {
+  const userId = Number(request.params.id);
+  if (userId === request.user.id) return response.status(400).json({ message: 'Administrators cannot delete their own account.' });
+  const target = await database.get('SELECT id, full_name, role FROM users WHERE id = ? AND role IN (?, ?)', [userId, 'coach', 'athlete']);
+  if (!target) return response.status(404).json({ message: 'User not found.' });
+  const relationships = await database.get(`
+    SELECT
+      (SELECT COUNT(*) FROM coach_applications WHERE coach_id = ? OR athlete_id = ?) AS applications,
+      (SELECT COUNT(*) FROM programs WHERE owner_user_id = ? OR coach_id = ? OR athlete_id = ?) AS programs,
+      (SELECT COUNT(*) FROM program_assignments WHERE coach_id = ? OR athlete_id = ?) AS assignments
+  `, [userId, userId, userId, userId, userId, userId, userId]);
+  if (Number(relationships.applications || 0) || Number(relationships.programs || 0) || Number(relationships.assignments || 0)) {
+    return response.status(409).json({ message: 'This account has applications or training records. Suspend it instead of deleting it to preserve history.' });
+  }
+  await database.transaction(async () => {
+    await database.run('DELETE FROM sessions WHERE user_id = ?', [userId]);
+    await database.run('DELETE FROM users WHERE id = ?', [userId]);
+  });
+  await addAuditLog(request.user.id, 'user_deleted', 'user', userId, 'success', { role: target.role });
+  response.json({ message: 'Account deleted.' });
+}));
+
+app.get('/api/admin/sports', ...requireAdmin, asyncRoute(async (request, response) => {
+  const sports = await database.all(`
+    SELECT s.*, (
+      SELECT COUNT(*) FROM programs p WHERE LOWER(p.sport) = LOWER(s.name)
+    ) + (
+      SELECT COUNT(*) FROM program_sessions ps WHERE LOWER(ps.sport) = LOWER(s.name)
+    ) AS related_records
+    FROM sports s ORDER BY s.name ASC
+  `);
+  response.json({ sports });
+}));
+
+app.post('/api/admin/sports', ...requireAdmin, asyncRoute(async (request, response) => {
+  const name = String((request.body || {}).name || '').trim();
+  const description = String((request.body || {}).description || '').trim();
+  if (!validText(name, 2) || name.length > 80 || description.length > 500) return response.status(400).json({ message: 'Provide a valid sport name and description.' });
+  if (await database.get('SELECT id FROM sports WHERE LOWER(name) = ?', [name.toLowerCase()])) return response.status(409).json({ message: 'A sport with that name already exists.' });
+  const result = await database.run('INSERT INTO sports (name, description, status) VALUES (?, ?, ?) RETURNING id', [name, description, 'ACTIVE']);
+  await addAuditLog(request.user.id, 'sport_created', 'sport', result.rows[0].id, 'success', { name });
+  response.status(201).json({ message: 'Sport created.', sport: await database.get('SELECT * FROM sports WHERE id = ?', [result.rows[0].id]) });
+}));
+
+app.put('/api/admin/sports/:id', ...requireAdmin, asyncRoute(async (request, response) => {
+  const sportId = Number(request.params.id);
+  const name = String((request.body || {}).name || '').trim();
+  const description = String((request.body || {}).description || '').trim();
+  if (!validText(name, 2) || name.length > 80 || description.length > 500) return response.status(400).json({ message: 'Provide a valid sport name and description.' });
+  const target = await database.get('SELECT * FROM sports WHERE id = ?', [sportId]);
+  if (!target) return response.status(404).json({ message: 'Sport not found.' });
+  const duplicate = await database.get('SELECT id FROM sports WHERE LOWER(name) = ? AND id <> ?', [name.toLowerCase(), sportId]);
+  if (duplicate) return response.status(409).json({ message: 'A sport with that name already exists.' });
+  await database.transaction(async () => {
+    await database.run('UPDATE sports SET name = ?, description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [name, description, sportId]);
+    if (target.name !== name) {
+      await database.run('UPDATE programs SET sport = ? WHERE LOWER(sport) = ?', [name, target.name.toLowerCase()]);
+      await database.run('UPDATE program_sessions SET sport = ? WHERE LOWER(sport) = ?', [name, target.name.toLowerCase()]);
+      await database.run('UPDATE assignment_sessions SET sport = ? WHERE LOWER(sport) = ?', [name, target.name.toLowerCase()]);
+    }
+  });
+  await addAuditLog(request.user.id, 'sport_updated', 'sport', sportId, 'success', { previous_name: target.name, name });
+  response.json({ message: 'Sport updated.', sport: await database.get('SELECT * FROM sports WHERE id = ?', [sportId]) });
+}));
+
+app.patch('/api/admin/sports/:id/status', ...requireAdmin, asyncRoute(async (request, response) => {
+  const sportId = Number(request.params.id);
+  const status = String((request.body || {}).status || '').trim().toUpperCase();
+  if (!['ACTIVE', 'INACTIVE'].includes(status)) return response.status(400).json({ message: 'Use ACTIVE or INACTIVE status.' });
+  const target = await database.get('SELECT * FROM sports WHERE id = ?', [sportId]);
+  if (!target) return response.status(404).json({ message: 'Sport not found.' });
+  await database.run('UPDATE sports SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [status, sportId]);
+  await addAuditLog(request.user.id, status === 'ACTIVE' ? 'sport_activated' : 'sport_deactivated', 'sport', sportId, 'success', { name: target.name, status });
+  response.json({ message: status === 'ACTIVE' ? 'Sport activated.' : 'Sport deactivated.', sport: await database.get('SELECT * FROM sports WHERE id = ?', [sportId]) });
+}));
+
+app.delete('/api/admin/sports/:id', ...requireAdmin, asyncRoute(async (request, response) => {
+  const sportId = Number(request.params.id);
+  const sport = await database.get('SELECT * FROM sports WHERE id = ?', [sportId]);
+  if (!sport) return response.status(404).json({ message: 'Sport not found.' });
+  const reference = await database.get(`
+    SELECT (SELECT COUNT(*) FROM programs WHERE LOWER(sport) = LOWER(?)) +
+           (SELECT COUNT(*) FROM program_sessions WHERE LOWER(sport) = LOWER(?)) +
+           (SELECT COUNT(*) FROM assignment_sessions WHERE LOWER(sport) = LOWER(?)) AS count
+  `, [sport.name, sport.name, sport.name]);
+  if (Number(reference.count || 0) > 0) return response.status(409).json({ message: 'This sport is referenced by existing training records and cannot be deleted.' });
+  await database.run('DELETE FROM sports WHERE id = ?', [sportId]);
+  await addAuditLog(request.user.id, 'sport_deleted', 'sport', sportId, 'success', { name: sport.name });
+  response.json({ message: 'Sport deleted.' });
+}));
+
+app.get('/api/admin/applications', ...requireAdmin, asyncRoute(async (request, response) => {
+  const status = String(request.query.status || '').trim().toLowerCase();
+  if (status && !['pending', 'accepted', 'rejected'].includes(status)) return response.status(400).json({ message: 'Invalid application status.' });
+  const conditions = status ? 'WHERE ca.status = ?' : '';
+  const params = status ? [status] : [];
+  const applications = await database.all(`
+    SELECT ca.*, coach.full_name AS coach_name, coach.email AS coach_email,
+           athlete.full_name AS athlete_name, athlete.email AS athlete_email
+    FROM coach_applications ca
+    JOIN users coach ON coach.id = ca.coach_id
+    JOIN users athlete ON athlete.id = ca.athlete_id
+    ${conditions}
+    ORDER BY ca.created_at DESC, ca.id DESC
+  `, params);
+  response.json({ applications });
+}));
+
+app.put('/api/admin/applications/:id', ...requireAdmin, asyncRoute(async (request, response) => {
+  const status = String((request.body || {}).status || '').trim().toLowerCase();
+  if (!['accepted', 'rejected'].includes(status)) return response.status(400).json({ message: 'Use accepted or rejected status.' });
+  const application = await database.get('SELECT * FROM coach_applications WHERE id = ?', [request.params.id]);
+  if (!application) return response.status(404).json({ message: 'Application not found.' });
+  if (application.status !== 'pending') return response.status(409).json({ message: 'Only pending applications can be changed.' });
+  await database.transaction(async () => {
+    await database.run('UPDATE coach_applications SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?', [status, application.id]);
+  });
+  await addAuditLog(request.user.id, status === 'accepted' ? 'coach_application_approved' : 'coach_application_rejected', 'coach_application', application.id, 'success', { coach_id: application.coach_id, athlete_id: application.athlete_id });
+  response.json({ message: `Application ${status}.` });
+}));
+
+app.get('/api/admin/audit', ...requireAdmin, asyncRoute(async (request, response) => {
+  const search = String(request.query.search || '').trim();
+  const action = String(request.query.action || '').trim();
+  const from = String(request.query.from || '').trim();
+  const to = String(request.query.to || '').trim();
+  const page = Math.max(1, Number.parseInt(request.query.page || '1', 10) || 1);
+  const limit = Math.min(100, Math.max(1, Number.parseInt(request.query.limit || '25', 10) || 25));
+  const conditions = [];
+  const params = [];
+  if (search) { const needle = `%${search.toLowerCase()}%`; params.push(needle, needle, needle); conditions.push('(LOWER(al.action) LIKE ? OR LOWER(COALESCE(al.resource_type, \'\')) LIKE ? OR LOWER(COALESCE(u.full_name, \'\')) LIKE ?)'); }
+  if (action) { params.push(action); conditions.push('al.action = ?'); }
+  if (from) { params.push(from); conditions.push('al.created_at >= ?'); }
+  if (to) { params.push(`${to} 23:59:59`); conditions.push('al.created_at <= ?'); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const count = await database.get(`SELECT COUNT(*) AS count FROM audit_logs al LEFT JOIN users u ON u.id = al.actor_user_id ${where}`, params);
+  params.push(limit, (page - 1) * limit);
+  const logs = await database.all(`SELECT al.*, u.full_name AS administrator_name FROM audit_logs al LEFT JOIN users u ON u.id = al.actor_user_id ${where} ORDER BY al.created_at DESC, al.id DESC LIMIT ? OFFSET ?`, params);
+  response.json({ logs, total: Number(count.count || 0), page, limit });
+}));
+
+app.put('/api/admin/profile', ...requireAdmin, asyncRoute(async (request, response) => {
+  const fullName = String((request.body || {}).full_name || request.user.full_name).trim();
+  const email = normalizeEmail((request.body || {}).email || request.user.email);
+  const password = String((request.body || {}).password || '');
+  if (!validText(fullName, 2) || fullName.length > 100 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return response.status(400).json({ message: 'Provide a valid name and email address.' });
+  if (password && (password.length < 8 || password.length > 72 || !/[A-Za-z]/.test(password) || !/[0-9]/.test(password))) return response.status(400).json({ message: 'Password must contain at least 8 characters including a letter and number.' });
+  const duplicate = await database.get('SELECT id FROM users WHERE LOWER(email) = ? AND id <> ?', [email, request.user.id]);
+  if (duplicate) return response.status(409).json({ message: 'An account with that email already exists.' });
+  await database.transaction(async () => {
+    if (password) {
+      const passwordHash = await bcrypt.hash(password, 10);
+      await database.run('UPDATE users SET full_name = ?, email = ?, password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND role = ?', [fullName, email, passwordHash, request.user.id, 'admin']);
+    } else {
+      await database.run('UPDATE users SET full_name = ?, email = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND role = ?', [fullName, email, request.user.id, 'admin']);
+    }
+  });
+  await addAuditLog(request.user.id, 'administrator_profile_updated', 'user', request.user.id, 'success', password ? { password_changed: true } : {});
+  const saved = await database.get('SELECT id, full_name, email, role, account_status, created_at, updated_at FROM users WHERE id = ?', [request.user.id]);
+  response.json({ message: 'Profile updated.', user: publicUser(saved) });
+}));
+
+app.get('/api/admin/profile', ...requireAdmin, asyncRoute(async (request, response) => {
+  const user = await database.get('SELECT id, full_name, email, role, account_status, created_at, updated_at FROM users WHERE id = ?', [request.user.id]);
+  response.json({ user: publicUser(user) });
+}));
+
 app.get('/health', (request, response) => {
   response.status(200).json({ status: 'ok' });
 });
@@ -1160,6 +1479,7 @@ app.use((error, request, response, next) => {
 
 async function startServer(port = Number(process.env.PORT || 3000), host = '0.0.0.0') {
   await database.initialize();
+  await ensureInitialAdministrator();
   return new Promise((resolve, reject) => {
     const server = app.listen(port, host, () => resolve(server));
     server.once('error', reject);
@@ -1194,4 +1514,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, startServer, stopServer };
+module.exports = { app, startServer, stopServer, ensureInitialAdministrator };

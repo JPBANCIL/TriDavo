@@ -26,6 +26,14 @@ Starting the application initializes the PostgreSQL schema using `database/schem
 
 The target must be empty in all eight application tables. The importer refuses a populated target so it cannot merge or overwrite records.
 
+For existing PostgreSQL databases, apply the additive administrator migration separately after a restorable backup:
+
+```sh
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/migrations/002_admin_module.sql
+```
+
+The migration adds the `admin` role, account status, sports catalog, session ownership, and audit indexes. It does not delete application records.
+
 ## Run the Data Import
 
 Stop application writes while importing, then run the utility explicitly:

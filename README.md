@@ -4,7 +4,8 @@ TRIDAVSUR is a mobile-first training platform for coaches and athletes. Coaches 
 
 ## Features
 
-- Coach and athlete registration, login, logout, and role-specific workspaces
+- Coach, athlete, and administrator registration/login model with role-specific workspaces
+- Administrator dashboard, user and sport management, coach application decisions, and read-only audit logs
 - Persistent PostgreSQL-backed sessions, rate-limited authentication, Helmet headers, same-origin JSON write checks, and server-side authorization
 - Coach applications with accept, reject, status, and duplicate-pending protection
 - Private athlete programs and coach-owned editable, duplicable templates
@@ -39,6 +40,18 @@ cp .env.example .env
 ```
 
 Set `DATABASE_URL` for PostgreSQL and a unique `SESSION_SECRET` in `.env`. Generate the secret with `openssl rand -base64 32`; production requires at least 32 characters. For local PostgreSQL without a URL, configure the `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, and `PGPASSWORD` variables. Keep `.env` and credentials out of Git.
+
+## Administrator setup
+
+The application supports a third `admin` role through the existing users table and session system. Public registration accepts only coach and athlete roles. Create the initial administrator once with environment variables:
+
+```text
+ADMIN_PASSWORD=<strong random password>
+```
+
+The bootstrap identity is fixed to `TRIDAVSUR Administrator` and `admin@tridavo.com`. Do not configure separate name or email variables.
+
+Set all three variables, start the application, then remove or disable them. The startup process validates the values, hashes the password with bcrypt, refuses to reuse a different account email, and records account creation in the audit log. It never logs or stores the plaintext password. Existing administrators may sign in through the **Administrator login** option.
 
 ## Database setup and migration
 
@@ -79,6 +92,7 @@ The API tests use an in-memory PostgreSQL adapter and never connect to or reset 
 - `database/session-store.js` – PostgreSQL session store
 - `database/migrate-sqlite-to-postgres.js` – explicit, guarded SQLite importer
 - `public/` – vanilla frontend, responsive styles, and app shell
+- `database/migrations/002_admin_module.sql` – idempotent administrator role/status/sports migration
 - `tests/` – API workflow and migration tests
 - `DEPLOYMENT.md` – Render and production deployment checklist
 - `MIGRATION_GUIDE.md` – SQLite data migration and verification steps
@@ -92,6 +106,15 @@ The API tests use an in-memory PostgreSQL adapter and never connect to or reset 
 - Assign only their own programs to accepted athletes
 - Cannot change workout details already copied into athlete assignments
 
+### Administrator
+
+- View platform and account statistics
+- Search, edit, suspend, reactivate, and safely delete coach and athlete accounts
+- Manage active/inactive sports without deleting historical references
+- Approve or reject coach applications
+- View read-only audit logs and update their own administrator profile
+- Cannot suspend or delete their own account through normal administrator routes
+
 ### Athlete
 
 - Apply to coaches and see application status
@@ -99,6 +122,20 @@ The API tests use an in-memory PostgreSQL adapter and never connect to or reset 
 - Complete only their own assigned workout records
 - Edit, duplicate, delete, and export their own personal plans
 - Cannot see other athletes' private data or modify coach templates
+
+## Administrator API routes
+
+All administrator routes require an authenticated session with the `admin` role:
+
+- `GET /api/admin/dashboard`
+- `GET /api/admin/users` and `GET|PUT|DELETE /api/admin/users/:id`
+- `PATCH /api/admin/users/:id/status`
+- `GET|POST /api/admin/sports`, `PUT|PATCH|DELETE /api/admin/sports/:id`
+- `GET /api/admin/applications` and `PUT /api/admin/applications/:id`
+- `GET /api/admin/audit`
+- `GET|PUT /api/admin/profile`
+
+Public coach and athlete APIs continue to use the existing `/api/auth/*`, `/api/programs/*`, and coach/athlete workflow routes.
 
 ## Schedule and assignment behavior
 

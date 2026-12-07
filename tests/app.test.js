@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { newDb } = require('pg-mem');
 const appDatabase = require('../database/database');
+const bcrypt = require('bcryptjs');
 
 process.env.NODE_ENV = 'test';
 process.env.SESSION_SECRET = 'test-secret';
@@ -9,7 +10,7 @@ const memoryDatabase = newDb();
 const { Pool: PostgresPool } = memoryDatabase.adapters.createPg();
 appDatabase.replacePool(new PostgresPool());
 
-const { app, startServer, stopServer } = require('../server');
+const { app, startServer, stopServer, ensureInitialAdministrator } = require('../server');
 
 let server;
 let baseUrl;
@@ -46,6 +47,10 @@ test.after(async () => {
 test('initializes PostgreSQL tables and serves health without exposing local database files', { concurrency: false }, async () => {
   const users = await appDatabase.get("SELECT column_name FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'password_hash'");
   const completion = await appDatabase.get("SELECT data_type FROM information_schema.columns WHERE table_name = 'assignment_sessions' AND column_name = 'completed'");
+  const accountStatus = await appDatabase.get("SELECT column_name FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'account_status'");
+  const sportsTable = await appDatabase.get("SELECT table_name FROM information_schema.tables WHERE table_name = 'sports'");
+  assert.ok(accountStatus);
+  assert.ok(sportsTable);
   assert.ok(users);
   assert.match(completion.data_type, /^(bool|boolean)$/);
   const health = await request('/health');
@@ -425,6 +430,185 @@ test('coach bulk assigns independent program copies and athlete marks workout co
     body: JSON.stringify({ completed: true }),
   });
   assert.equal(mutateOtherAthleteSession.response.status, 403);
+});
+
+test('administrator authentication, authorization, management, and audit workflows', { concurrency: false }, async () => {
+  process.env.ADMIN_PASSWORD = 'AdminPass123';
+  await ensureInitialAdministrator();
+
+  await request('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ full_name: 'Coach Test', email: 'coach@example.com', password: 'Password123', role: 'coach' }),
+  });
+  await request('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ full_name: 'Athlete Test', email: 'athlete@example.com', password: 'Password123', role: 'athlete' }),
+  });
+
+  const publicAdminRegistration = await request('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify({ full_name: 'Forbidden Admin', email: 'forbidden-admin@example.com', password: 'Password123', role: 'admin' }),
+  });
+  assert.equal(publicAdminRegistration.response.status, 400);
+
+  const badAdminLogin = await request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@tridavo.com', password: 'wrongpassword' }),
+  });
+  assert.equal(badAdminLogin.response.status, 401);
+
+  const adminLogin = await request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'admin@tridavo.com', password: 'AdminPass123' }),
+  });
+  assert.equal(adminLogin.response.status, 200, adminLogin.data.message);
+  assert.equal(adminLogin.data.user.role, 'admin');
+  const adminCookie = cookieValue(adminLogin.response.headers.get('set-cookie'));
+
+  const adminRecord = await appDatabase.get('SELECT password_hash, account_status FROM users WHERE email = ?', ['admin@tridavo.com']);
+  assert.equal(adminRecord.account_status, 'ACTIVE');
+  assert.equal(await bcrypt.compare('AdminPass123', adminRecord.password_hash), true);
+  const originalAdminHash = adminRecord.password_hash;
+  process.env.ADMIN_PASSWORD = 'DifferentPass123';
+  await ensureInitialAdministrator();
+  delete process.env.ADMIN_PASSWORD;
+  const unchangedAdmin = await appDatabase.get('SELECT password_hash FROM users WHERE email = ?', ['admin@tridavo.com']);
+  assert.equal(unchangedAdmin.password_hash, originalAdminHash);
+
+  const coachLogin = await request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'coach@example.com', password: 'Password123' }),
+  });
+  assert.equal(coachLogin.response.status, 200, coachLogin.data.message);
+  const coachCookie = cookieValue(coachLogin.response.headers.get('set-cookie'));
+  const coachForbidden = await request('/api/admin/dashboard', { headers: { Cookie: coachCookie } });
+  assert.equal(coachForbidden.response.status, 403);
+
+  const unauthenticated = await request('/api/admin/dashboard');
+  assert.equal(unauthenticated.response.status, 401);
+
+  const dashboard = await request('/api/admin/dashboard', { headers: { Cookie: adminCookie } });
+  assert.equal(dashboard.response.status, 200);
+  assert.ok(Number(dashboard.data.stats.total_users) >= 3);
+
+  const users = await request('/api/admin/users?search=athlete&role=athlete', { headers: { Cookie: adminCookie } });
+  assert.equal(users.response.status, 200);
+  assert.ok(users.data.users.length >= 1);
+
+  const athleteRecordForTest = await appDatabase.get('SELECT id FROM users WHERE email = ?', ['athlete@example.com']);
+  const athleteLogin = await request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'athlete@example.com', password: 'Password123' }),
+  });
+  const athleteCookie = cookieValue(athleteLogin.response.headers.get('set-cookie'));
+
+  const suspend = await request(`/api/admin/users/${athleteRecordForTest.id}/status`, {
+    method: 'PATCH',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ account_status: 'SUSPENDED' }),
+  });
+  assert.equal(suspend.response.status, 200, suspend.data.message);
+
+  const invalidatedSession = await request('/api/programs', { headers: { Cookie: athleteCookie } });
+  assert.equal(invalidatedSession.response.status, 401);
+  const suspendedLogin = await request('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'athlete@example.com', password: 'Password123' }),
+  });
+  assert.equal(suspendedLogin.response.status, 403);
+
+  const reactivate = await request(`/api/admin/users/${athleteRecordForTest.id}/status`, {
+    method: 'PATCH',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ account_status: 'ACTIVE' }),
+  });
+  assert.equal(reactivate.response.status, 200);
+
+  const edited = await request(`/api/admin/users/${athleteRecordForTest.id}`, {
+    method: 'PUT',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ full_name: 'Athlete Test Updated', email: 'athlete@example.com' }),
+  });
+  assert.equal(edited.response.status, 200, edited.data.message);
+
+  const addSport = await request('/api/admin/sports', {
+    method: 'POST',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ name: 'Rowing', description: 'Rowing and sculling sessions.' }),
+  });
+  assert.equal(addSport.response.status, 201, addSport.data.message);
+  const rowingId = addSport.data.sport.id;
+
+  const duplicateSport = await request('/api/admin/sports', {
+    method: 'POST',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ name: 'rowing', description: 'Duplicate.' }),
+  });
+  assert.equal(duplicateSport.response.status, 409);
+
+  const deactivateSport = await request(`/api/admin/sports/${rowingId}/status`, {
+    method: 'PATCH',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ status: 'INACTIVE' }),
+  });
+  assert.equal(deactivateSport.response.status, 200);
+  const deleteSport = await request(`/api/admin/sports/${rowingId}`, {
+    method: 'DELETE',
+    headers: { Cookie: adminCookie },
+  });
+  assert.equal(deleteSport.response.status, 200, deleteSport.data.message);
+
+  const coachRecordForTest = await appDatabase.get("SELECT id FROM users WHERE role = 'coach' ORDER BY id LIMIT 1");
+  await appDatabase.run('INSERT INTO coach_applications (coach_id, athlete_id, message, status) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING', [coachRecordForTest.id, athleteRecordForTest.id, 'Administrator workflow test.', 'pending']);
+  const application = await appDatabase.get('SELECT id FROM coach_applications WHERE coach_id = ? AND athlete_id = ? AND status = ? ORDER BY id DESC LIMIT 1', [coachRecordForTest.id, athleteRecordForTest.id, 'pending']);
+  assert.ok(application);
+  const rejectApplication = await request(`/api/admin/applications/${application.id}`, {
+    method: 'PUT',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ status: 'rejected' }),
+  });
+  assert.equal(rejectApplication.response.status, 200, rejectApplication.data.message);
+
+  const audit = await request('/api/admin/audit?action=user_suspended', { headers: { Cookie: adminCookie } });
+  assert.equal(audit.response.status, 200);
+  assert.ok(audit.data.logs.some((log) => log.action === 'user_suspended'));
+
+  const coachCannotAudit = await request('/api/admin/audit', { headers: { Cookie: coachCookie } });
+  assert.equal(coachCannotAudit.response.status, 403);
+
+  const athleteAuditLogin = await request('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'athlete@example.com', password: 'Password123' }) });
+  const athleteCannotAudit = await request('/api/admin/audit', { headers: { Cookie: cookieValue(athleteAuditLogin.response.headers.get('set-cookie')) } });
+  assert.equal(athleteCannotAudit.response.status, 403);
+
+  const adminId = await appDatabase.get("SELECT id FROM users WHERE role = 'admin' LIMIT 1");
+  const selfSuspend = await request(`/api/admin/users/${adminId.id}/status`, {
+    method: 'PATCH',
+    headers: { Cookie: adminCookie },
+    body: JSON.stringify({ account_status: 'SUSPENDED' }),
+  });
+  assert.equal(selfSuspend.response.status, 400);
+
+  const relationshipDelete = await request(`/api/admin/users/${athleteRecordForTest.id}`, {
+    method: 'DELETE',
+    headers: { Cookie: adminCookie },
+  });
+  assert.equal(relationshipDelete.response.status, 409);
+
+  const selfDelete = await request(`/api/admin/users/${adminId.id}`, {
+    method: 'DELETE',
+    headers: { Cookie: adminCookie },
+  });
+  assert.equal(selfDelete.response.status, 400);
+
+  const triathlon = await appDatabase.get("SELECT id FROM sports WHERE LOWER(name) = 'triathlon'");
+  if (triathlon) {
+    await appDatabase.run("INSERT INTO programs (owner_user_id, name, sport, goal, description, duration_weeks) VALUES (?, 'Referenced Sport Plan', 'Triathlon', 'Safety test', '', 1)", [coachRecordForTest.id]);
+    const referencedDelete = await request(`/api/admin/sports/${triathlon.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(referencedDelete.response.status, 409);
+  }
 });
 
 test('PostgreSQL session survives an application listener and pool restart', { concurrency: false }, async () => {
